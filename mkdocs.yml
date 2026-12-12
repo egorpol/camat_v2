@@ -64,6 +64,7 @@ nav:
           - Playback data: guides/playback.md
           - From MEI to a web edition: guides/web-edition.md
           - Review pages: guides/review-pages.md
+          - Measure-by-measure collation: guides/collation-workflow.md
           - Test sources: guides/sources.md
       - 2. Parse music into CAMAT representations: guides/parsing-representations.md
       - "3. Analyse music: statistics and pattern search":

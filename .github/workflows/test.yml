@@ -57,10 +57,10 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             pyproject.toml
-      - name: Install Poppler and RELAX NG processor
+      - name: Install Poppler, RELAX NG processor, and librsvg
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends poppler-utils libxml2-utils
+          sudo apt-get install -y --no-install-recommends poppler-utils libxml2-utils librsvg2-bin
       - run: python -m pip install ".[test,validation]"
       - run: python -m pytest tests --ignore=tests/release -q -rs --junitxml=unit-results.xml
       - name: Require every test to run without skips
@@ -116,10 +116,10 @@ jobs:
       - name: Verify shared release files
         working-directory: dist
         run: sha256sum --check --strict ../release-checksums.txt
-      - name: Install RELAX NG processor
+      - name: Install RELAX NG processor and librsvg
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxml2-utils
+          sudo apt-get install -y --no-install-recommends libxml2-utils librsvg2-bin
       - name: Test installed wheel and validation regressions without skips
         run: >-
           python scripts/test_release_matrix.py

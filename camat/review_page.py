@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from . import __version__
+from ._review_page_v2 import V2_TEMPLATE_FILES
 from .web_edition import VEROVIO_OPTIONS as SITE_VEROVIO_OPTIONS
 
 MEI = "{http://www.music-encoding.org/ns/mei}"
@@ -624,7 +625,13 @@ def _check_spec(spec: dict, base: Path, problems: list[str]) -> tuple[str | None
 
 
 def build_review_page(spec: str | Path | dict, out: str | Path, *, base_dir: str | Path | None = None) -> dict:
-    """Check a review spec and build the review page into the new folder ``out``.
+    """Check a review spec (v1 or v2) and build the review page into the new folder ``out``.
+
+    Version 2 specs (``"version": 2``, or specs without ``"cards"``) build the
+    default pre-apply 3-pane collation review layout (**Facsimile -> Current
+    MEI -> Proposed MEI**) with finding cards, filters, batch triage, compact
+    XML diffs, lightbox navigation, and ``Copy summary``. Version 1 specs
+    continue to build the post-edit git-ref comparison layout unchanged.
 
     ``spec`` is the path of a JSON file or the same object as a dict; its paths
     are relative to the file's folder, or to ``base_dir`` (default: the current
@@ -635,6 +642,10 @@ def build_review_page(spec: str | Path | dict, out: str | Path, *, base_dir: str
     """
     data, base = _read_config(spec, base_dir)
     out = Path(out).resolve()
+    if data.get("version") == 2 or ("version" not in data and "cards" not in data):
+        from ._review_page_v2 import build_v2_review_page
+
+        return build_v2_review_page(data, base, out, ReviewSpecError)
     problems: list[str] = []
     if out.exists():
         problems.append(f"OUT {out} exists; each review goes into a new folder")
@@ -697,25 +708,77 @@ def build_review_page(spec: str | Path | dict, out: str | Path, *, base_dir: str
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Build the review page, or list every problem and write nothing."""
+    """Build the review page (v1 spec, v2 collation spec, or ``--run`` dir), or list every problem."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("spec", help="review spec (JSON); its paths are relative to its folder")
-    parser.add_argument("out", help="output folder, which must not exist")
+    parser.add_argument("spec_or_out", help="review spec (JSON), or output folder when --run is passed")
+    parser.add_argument("out", nargs="?", help="output folder, which must not exist")
+    parser.add_argument("--run", dest="run_dir", help="build default 3-pane collation review from a camat-collate run dir")
+    parser.add_argument("--title", help="override page title (with --run)")
+    parser.add_argument("--storage-key", help="override localStorage key (with --run)")
+    parser.add_argument("--phase2", help="path to phase2_verified.json (with --run)")
+    parser.add_argument("--meta", help="path to proposed_meta.json (with --run)")
+    parser.add_argument("--rechecks", help="path to rechecks.json (with --run)")
+    parser.add_argument("--marks", help="partial marks file to prefill decisions (with --run)")
+    parser.add_argument("--conventions", help="JSON file of active edition conventions (with --run)")
+    parser.add_argument("--no-systems", action="store_true", help="skip all_systems.html (with --run)")
     args = parser.parse_args(argv)
-    import verovio
 
-    # Only errors: a long card of rows prints a layout warning for nearly every bar.
-    verovio.enableLog(verovio.LOG_ERROR)
+    if args.run_dir:
+        if args.out is not None:
+            parser.error("With --run RUN_DIR, pass only OUT (not both SPEC and OUT)")
+        from .collation.review import build_collation_review
+
+        try:
+            report = build_collation_review(
+                args.run_dir,
+                args.spec_or_out,
+                title=args.title,
+                storage_key=args.storage_key,
+                phase2_path=args.phase2,
+                meta_path=args.meta,
+                rechecks_path=args.rechecks,
+                marks_file=args.marks,
+                conventions_path=args.conventions,
+                include_systems=not args.no_systems,
+            )
+        except (ReviewSpecError, OSError, ValueError, KeyError) as exc:
+            print(f"camat-review-page: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Built {report['out']}: {report['cards']} finding{'s' if report['cards'] != 1 else ''} "
+            f"({report['encoding_findings']} encoding, {report['print_notes']} print notes, "
+            f"{report['rejected']} rejected), {report['crops']} crops, {report['bytes'] / 1024:.0f} KB"
+        )
+        print(f"Open {Path(report['out']) / 'index.html'} in a browser.")
+        return 0
+
+    if args.out is None:
+        parser.error("the following arguments are required: out")
+
     try:
-        report = build_review_page(args.spec, args.out)
+        # Lazy Verovio import: v2 pre-rendered specs do not require Verovio at build time.
+        spec_peek, _ = _read_config(args.spec_or_out, None)
+        if not (spec_peek.get("version") == 2 or ("version" not in spec_peek and "cards" not in spec_peek)):
+            import verovio
+
+            # Only errors: a long card of rows prints a layout warning for nearly every bar.
+            verovio.enableLog(verovio.LOG_ERROR)
+        report = build_review_page(args.spec_or_out, args.out)
     except (ReviewSpecError, OSError) as exc:
         print(f"camat-review-page: {exc}", file=sys.stderr)
         return 1
-    print(f"Built {report['out']}: {report['cards']} card{'s' if report['cards'] != 1 else ''}, "
-          f"{report['rows']} rows, {report['renders']} renders, {report['crops']} crops, "
-          f"{report['bytes'] / 1024:.0f} KB")
-    for warning in report["warnings"]:
-        print(f"  {warning}")
+    if report.get("version") == 2:
+        print(
+            f"Built {report['out']}: {report['cards']} finding{'s' if report['cards'] != 1 else ''} "
+            f"({report['encoding_findings']} encoding, {report['print_notes']} print notes, "
+            f"{report['rejected']} rejected), {report['crops']} crops, {report['bytes'] / 1024:.0f} KB"
+        )
+    else:
+        print(f"Built {report['out']}: {report['cards']} card{'s' if report['cards'] != 1 else ''}, "
+              f"{report['rows']} rows, {report['renders']} renders, {report['crops']} crops, "
+              f"{report['bytes'] / 1024:.0f} KB")
+        for warning in report["warnings"]:
+            print(f"  {warning}")
     print(f"Open {Path(report['out']) / 'index.html'} in a browser.")
     return 0
 

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="camat $camat_version (camat.review_page v2)">
+<title>$title</title>
+<link rel="stylesheet" href="collation.css">
+</head>
+<body>
+<main>
+<h1>$title</h1>
+$lead
+$intro
+$conventions
+$rechecks
+$stats
+<div class="toolbar" role="region" aria-label="Review filters and controls">
+  <div class="toolbar-row filters">
+    $filters
+    <span class="progress" id="prog" aria-live="polite">0 / $total_findings decided</span>
+  </div>
+  <div class="toolbar-row controls">
+    <button type="button" class="fbtn" id="jump">Jump to next unanswered</button>
+    <span class="batch-group" aria-label="Batch triage visible unanswered cards">
+      <label class="batch-label" for="batch-choice">Batch:</label>
+      <select id="batch-choice" aria-label="Batch triage decision">
+        $batch_options
+      </select>
+      <button type="button" class="fbtn" id="batch-apply">Mark visible unanswered</button>
+      <button type="button" class="fbtn" id="batch-undo" disabled>Undo batch</button>
+    </span>
+    <label class="toggle"><input id="show-proposed" type="checkbox" checked> Show $proposed_label</label>
+    <label class="toggle"><input id="expand-diffs" type="checkbox"> Expand all XML diffs</label>
+  </div>
+</div>
+
+<div id="cards">
+$cards
+</div>
+
+$rejected
+
+<p class="summary-actions">
+  <button type="button" class="primary" id="copy">Copy summary</button>
+  <span id="copy-status" class="copy-status" aria-live="polite"></span>
+</p>
+<div id="out" aria-label="Review summary output"></div>
+</main>
+<dialog id="dlg" aria-label="Score image zoom">
+  <img alt="">
+  <div class="zoom-nav">
+    <button type="button" id="prev" autofocus>&larr; Prev</button>
+    <span id="zoom-caption" aria-live="polite"></span>
+    <button type="button" id="next">Next &rarr;</button>
+    <button type="button" id="close-zoom">Close</button>
+  </div>
+</dialog>
+<script id="review-data" type="application/json">$data</script>
+<script src="collation.js"></script>
+</body>
+</html>

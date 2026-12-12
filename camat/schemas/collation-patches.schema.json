@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "camat-collate declarative line-preserving MEI proposals",
+  "description": "Guarded, line-preserving XML patch registry for pre-apply 3-pane preview rendering and transactional application after human adjudication.",
+  "type": "object",
+  "required": ["version", "baseline_sha256", "proposals"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"type": "string"},
+    "version": {"const": 1},
+    "baseline_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Expected SHA-256 hex digest of the unmodified baseline MEI file."
+    },
+    "proposals": {
+      "type": "array",
+      "items": {"$ref": "#/definitions/proposal"}
+    }
+  },
+  "definitions": {
+    "edit": {
+      "type": "object",
+      "required": ["before", "after"],
+      "additionalProperties": false,
+      "properties": {
+        "before": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact existing XML line(s) (leading indentation stripped from the first line, relative indentation preserved on subsequent lines)."
+        },
+        "after": {
+          "type": "string",
+          "description": "Replacement XML line(s), or empty string to delete."
+        },
+        "scope": {
+          "enum": ["measures", "document"],
+          "default": "measures",
+          "description": "Search within the proposal's declared measures (default) or anywhere in the MEI document (e.g. for updating a header or section-level <annot>)."
+        }
+      }
+    },
+    "append": {
+      "type": "object",
+      "required": ["measure_open", "xml"],
+      "additionalProperties": false,
+      "properties": {
+        "measure_open": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact opening <measure ...> tag line of the target measure."
+        },
+        "xml": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Element XML to insert immediately before the matching </measure> closing tag."
+        },
+        "indent": {
+          "type": "string",
+          "default": "   ",
+          "description": "Extra indentation added relative to </measure>."
+        }
+      }
+    },
+    "proposal": {
+      "type": "object",
+      "required": ["fid", "measures", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "fid": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "measures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": ["integer", "string"]},
+          "description": "Touched measures by integer/@n string or #measure_xml_id."
+        },
+        "summary": {"type": "string", "minLength": 1},
+        "highlight_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "default": [],
+          "description": "xml:ids that must exist after the edit and will be highlighted green in the Proposed MEI preview."
+        },
+        "visual_expected": {
+          "type": "boolean",
+          "default": true,
+          "description": "False for XML metadata/ID-only edits where the engraved score is not expected to change visibly."
+        },
+        "guards": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "default": [],
+          "description": "Exact XML fragments that must appear uniquely inside the touched measures before applying."
+        },
+        "edits": {
+          "type": "array",
+          "items": {"$ref": "#/definitions/edit"},
+          "default": []
+        },
+        "append": {
+          "anyOf": [
+            {"$ref": "#/definitions/append"},
+            {"type": "array", "items": {"$ref": "#/definitions/append"}},
+            {"type": "null"}
+          ],
+          "default": null
+        }
+      }
+    }
+  }
+}

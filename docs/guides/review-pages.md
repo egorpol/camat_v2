@@ -3,15 +3,24 @@ title: Review pages
 ---
 # Review pages
 
-`camat-review-page` makes a local page for a person to confirm corrected
-readings against the printed source. After correcting a batch by hand, from
-a lint report or with an assistant, write one question per card. The
-reviewer compares the source with the notation, marks each answer and
-copies a summary back to the editor.
+`camat-review-page` builds a local, server-free HTML page for an editor to
+confirm readings against a printed source. It supports two spec versions:
 
-The builder requires CAMAT 0.2.9 or newer. It renders the notation during
-the build; the reviewer only needs a browser. Open the result as a local
-file, without a server.
+- **Version 2 (default for pre-apply collation runs):** a three-pane
+  **Facsimile → Current MEI → Proposed MEI** layout with finding cards,
+  severity/category/unanswered filters, batch triage (with undo), compact
+  color-coded XML diffs, lightbox keyboard navigation (`←` / `→`), convention
+  callouts, rechecked false-positive banners, and **Copy summary** export
+  compatible with `camat-collate apply`.
+  See [Measure-by-measure collation](collation-workflow.md) for the end-to-end
+  `camat-collate` pipeline, or run directly from a collation run directory:
+  `camat-review-page --run RUN_DIR OUT`.
+- **Version 1 (post-edit git comparison):** compares a facsimile crop, a git
+  `before_ref` render (`HEAD`), and the already-edited working-tree MEI.
+
+The builder renders the notation (or packages pre-cut collation crops) during
+the build; the reviewer only needs a browser. Open the result as a local file,
+without a server.
 
 ## What the reviewer sees
 
@@ -260,6 +269,43 @@ except ReviewSpecError as error:
 its paths, for example `build_review_page(spec, "OUT", base_dir="edition")`;
 without it, paths are relative to the current folder. The report contains
 `out`, `cards`, `rows`, `renders`, `crops`, `warnings`, `files` and `bytes`.
+
+## Version 2 collation specs (`review-v2.schema.json`)
+
+For pre-apply collation reviews, pass a version 2 JSON spec (`"version": 2`,
+validated against `camat/schemas/review-v2.schema.json`) or build directly from
+a `camat-collate` run folder:
+
+```bash
+camat-review-page --run validation/runs/work-pass validation/runs/work-pass/review-v1
+```
+
+Each finding card renders three panes side by side (**Facsimile**, **Current
+MEI**, **Proposed MEI** — collapsing cleanly to two panes for `print_note`
+cards or when **Show Proposed MEI** is unchecked), a compact **XML diff**
+drawer (auto-expanded when `"visual_expected": false` so XML metadata-only
+edits remain transparent), radio decisions (`apply`, `keep_mei`, `other`, or
+`keep_no_change`, `annotate`, `other` for print notes), and an editorial note
+box.
+
+The sticky toolbar provides:
+
+- Filter pills by encoding fixes, print notes, severity, category, and live
+  **Unanswered (N)** count.
+- **Jump to next unanswered** to scroll directly to the next undecided visible
+  card.
+- **Batch triage** (**Mark visible unanswered** + **Undo batch**), which only
+  marks currently visible undecided cards that offer the selected choice and
+  never overwrites already-decided cards.
+- **Show Proposed MEI** and **Expand all XML diffs** toggles.
+- Click-to-zoom lightbox with `←` / `→` arrow keys cycling directly across the
+  visible panes of the current card.
+- Optional `marks_file` or `prefilled` map to carry forward earlier partial
+  marks without overwriting existing `localStorage` entries.
+- Optional `systems` list to generate a companion `all_systems.html` browser.
+
+**Copy summary** outputs parseable decision lines (`- F001 (m.1, ornament): apply | optional note`)
+that `camat-collate apply` parses directly.
 
 ## Limits
 

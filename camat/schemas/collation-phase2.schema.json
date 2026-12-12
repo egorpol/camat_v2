@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "camat-collate Phase 2 adversarial verification chunk result",
+  "description": "Structured JSON output for one chunk of candidate findings verified independently against zoomed facsimile crops, red-highlighted Verovio crops, and raw MEI measure XML.",
+  "type": "object",
+  "required": ["chunk_index", "verdicts"],
+  "additionalProperties": false,
+  "properties": {
+    "chunk_index": {"type": "integer", "minimum": 1},
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "fid",
+          "verdict",
+          "category",
+          "severity",
+          "verified_xml_ids",
+          "verified_print_reading",
+          "verified_mei_reading",
+          "verified_proposed_fix",
+          "verifier_note",
+          "confidence"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "fid": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+          "verdict": {
+            "type": "string",
+            "enum": ["confirmed", "revised", "false_positive"]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "pitch",
+              "accidental",
+              "rhythm",
+              "rest",
+              "figured_bass",
+              "ornament",
+              "slur_tie",
+              "articulation",
+              "dynamic_text",
+              "clef_barline",
+              "voicing_beam",
+              "print_note"
+            ]
+          },
+          "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+          "verified_xml_ids": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "verified_print_reading": {"type": "string", "minLength": 1},
+          "verified_mei_reading": {"type": "string", "minLength": 1},
+          "verified_proposed_fix": {"type": "string", "minLength": 1},
+          "verifier_note": {"type": "string"},
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+        }
+      }
+    }
+  }
+}
