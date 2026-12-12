@@ -102,7 +102,12 @@ h1, h2 { font-weight: 600; line-height: 1.25; }
   min-width: 0;
   color: var(--muted);
   font-size: 0.85rem;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 600px) {
+  #status { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 }
 #status code { color: var(--text); }
 
@@ -126,6 +131,7 @@ h1, h2 { font-weight: 600; line-height: 1.25; }
 }
 .score { padding: 8px; min-height: 12rem; }
 .score svg { display: block; width: 100%; height: auto; }
+.score svg.definition-scale { font-family: "Times New Roman", "Liberation Serif", "Nimbus Roman", Times, serif; }
 .message { color: #555; padding: 1rem; margin: 0; }
 
 /* Verovio SVG: hover, pinned bar, editorial-note targets (all, or the selected note). */
@@ -142,7 +148,15 @@ h1, h2 { font-weight: 600; line-height: 1.25; }
 .score.show-boxes .is-pinned > rect.measure-box, .score.mark-notes .is-pinned > rect.measure-box.has-note { stroke: var(--active) !important; }
 
 @media (min-width: 901px) {
-  .facs { position: sticky; top: 64px; max-height: calc(100vh - 72px); overflow: auto; }
+  .facs {
+    position: sticky;
+    top: 64px;
+    max-height: calc(100vh - 72px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-gutter: stable;
+    overflow-anchor: none;
+  }
 }
 .intro {
   background: var(--surface);

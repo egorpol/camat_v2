@@ -6,7 +6,7 @@ title: From MEI to a web edition
 `camat-build-site` turns finished MEI files into a static web edition: a
 folder of files that any web host can serve, GitHub Pages included. Visitors'
 browsers render each work with Verovio at its encoded page and system breaks.
-The editorial notes (`<annot>`) appear beside the score, and the facsimile,
+The editorial notes (`<annot>`) appear below the score, and the facsimile,
 when there is one, appears next to it with a zone for every bar. Hovering a
 symbol shows its bar and `xml:id`, and a link such as `#suite/10` opens a bar.
 
@@ -160,12 +160,40 @@ A footer with a link:
 | `bar_boxes` | Bar boxes |
 | `hint` | Hover a bar or a symbol to see its bar number and xml:id. |
 
-The Verovio defaults are those of the facsimile notebook: `breaks: encoded`,
-`adjustPageHeight`, `footer: none`, `svgViewBox`, `condense: none`,
-`scale: 35`, `spacingLinear: 0.25`, `spacingNonLinear: 0.6` and
+The Verovio defaults are those of the facsimile notebook with extra vertical
+breathing: `breaks: encoded`, `adjustPageHeight`, `footer: none`, `svgViewBox`,
+`condense: none`, `scale: 35`, `spacingLinear: 0.25`, `spacingNonLinear: 0.6`,
+`spacingStaff: 14`, `spacingBraceGroup: 16`, `dynamDist: 1.5` and
 `minLastJustification: 0`. Set `"minLastJustification": 0.8` when the print
 leaves its last systems short (see
 [Check and view](pdf-facsimiles.md#8-check-and-view)).
+
+Under the default `breaks: encoded` and `condense: none`, if a work uses
+whole-system `<mSpace/>` staves to omit instruments from a printed system, the
+viewer automatically condenses those `<mSpace/>` staves while keeping printed
+`<mRest/>` / `<rest/>` staves visible (working on a cloned DOM so the archival
+MEI is unchanged). Setting `"condense"` to another value in `"verovio"` (for
+example `"auto"` or `"encoded"`) bypasses that helper and passes your setting
+straight to Verovio.
+
+The default page width (`2100`, Verovio's own default) suits 2-staff and
+standard chamber prints. For wide folio or orchestral prints with long systems
+or left instrument labels, override `"verovio"` in `site.json` (typical values:
+`pageWidth: 2800`–`3200`, `pageMarginLeft: 100`–`120`, `pageMarginRight: 70`,
+`spacingLinear: 0.25`–`0.28`):
+
+```json
+"verovio": {
+  "pageWidth": 2800,
+  "pageMarginLeft": 120,
+  "pageMarginRight": 70,
+  "spacingLinear": 0.28
+}
+```
+
+Projects that customize the built `viewer.css` for folio scores can also widen
+the container and score column (e.g., `max-width: 1760px` and
+`grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr)`).
 
 camat ships a JSON Schema of this format, `camat/schemas/site.schema.json`.
 Editors such as VS Code then complete the keys and mark mistakes:
@@ -287,7 +315,7 @@ and facsimile pages.
 ## Publish
 
 Any static web host can serve the folder as it is. Visitors need an internet
-connection: Verovio 6.3.0 loads from jsDelivr with a Subresource Integrity
+connection: Verovio 6.4.1 loads from jsDelivr with a Subresource Integrity
 check. pdf.js 6.3.289, needed only when a site offers the PDF, loads from
 jsDelivr without one. For GitHub Pages, build into `_site` in a
 GitHub Actions workflow and deploy that folder;

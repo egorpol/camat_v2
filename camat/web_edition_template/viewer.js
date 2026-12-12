@@ -4,15 +4,17 @@
 // camat.web_edition from a site config (the JSON in index.html) and works.json;
 // the facsimile comes from an adapter module, facsimile-<type>.js.
 
-const VEROVIO_URL = 'https://cdn.jsdelivr.net/npm/verovio@6.3.0/dist/verovio-toolkit-wasm.js';
-const VEROVIO_SRI = 'sha384-7oICD/hf52uWdE8X0lMFqe7iIspaUj3aQjeZUnBQZpxjrZcHtqlRd3C78cje2e19';
+const VEROVIO_URL = 'https://cdn.jsdelivr.net/npm/verovio@6.4.1/dist/verovio-toolkit-wasm.js';
+const VEROVIO_SRI = 'sha384-hzhma/xoJaEwUDLEd6OT7wWvVK1Tuj9yic8bwZJZIfY8U0G/RSkmFCGBZYm9AOWI';
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const MEI_NS = 'http://www.music-encoding.org/ns/mei';
 
-const CONFIG = JSON.parse(document.getElementById('site-config').textContent);
-const LABELS = CONFIG.labels;
+const CONFIG_NODE = typeof document !== 'undefined' ? document.getElementById('site-config') : null;
+const CONFIG = CONFIG_NODE ? JSON.parse(CONFIG_NODE.textContent) : null;
+const LABELS = CONFIG?.labels ?? {};
 // Every site under one github.io user shares an origin: keys carry the site's prefix.
-const storageKey = (name) => `${CONFIG.prefix}-${name}`;
+const storageKey = (name) => `${CONFIG?.prefix ?? 'camat'}-${name}`;
 const SETTINGS = { markNotes: storageKey('mark-notes'), measureBoxes: storageKey('measure-boxes') };
 
 const $ = (id) => document.getElementById(id);
@@ -64,6 +66,125 @@ function enclosingMeasure(el) {
     if (node.localName === 'measure') return xmlId(node);
   }
   return null;
+}
+
+// Scores with omitted staves encode them with <mSpace/> (keeping every declared
+// staff in every measure for validation), whereas printed whole-measure rests
+// use <mRest/>. Verovio's condense:'auto' hides both identically. Under the
+// default encoded-breaks / condense:'none' settings, when a work has any system
+// with both active staves and whole-system <mSpace/> staves, clone the MEI for
+// Verovio rendering, mark <scoreDef> optimizable, and pin whole-system
+// rest-only staves (<mRest/>/<rest/>) with an invisible extra-layer note so
+// only the unprinted <mSpace/> staves condense. Archival model.text stays as is.
+export function prepareRenderMei(doc, serialized, verovioOptions = {}) {
+  const breaks = verovioOptions?.breaks ?? 'encoded';
+  const condense = verovioOptions?.condense ?? 'none';
+  if (breaks !== 'encoded' || condense !== 'none') return { condense: false, renderText: serialized };
+
+  const collectSystems = (root) => {
+    const systems = [];
+    const walk = (container, state) => {
+      for (const child of container.children) {
+        if (child.localName === 'pb' || child.localName === 'sb') {
+          if (state.cur.length) systems.push(state.cur);
+          state.cur = [];
+        } else if (child.localName === 'measure') {
+          state.cur.push(child);
+        } else if (child.localName === 'section' || child.localName === 'ending') {
+          walk(child, state);
+        }
+      }
+    };
+    for (const score of root.getElementsByTagName('score')) {
+      const state = { cur: [] };
+      walk(score, state);
+      if (state.cur.length) systems.push(state.cur);
+    }
+    return systems;
+  };
+  const staffNumbers = (measures) => {
+    const nums = new Set();
+    for (const m of measures) {
+      for (const ch of m.children) if (ch.localName === 'staff') nums.add(ch.getAttribute('n'));
+    }
+    return [...nums];
+  };
+  const staffKind = (measures, staffN) => {
+    let seen = false;
+    let hasMSpace = false;
+    let hasRest = false;
+    let hasOther = false;
+    const inspectLayer = (container) => {
+      for (const el of container.children) {
+        if (el.localName === 'mSpace') hasMSpace = true;
+        else if (el.localName === 'mRest' || el.localName === 'rest') hasRest = true;
+        else if (el.localName === 'beam' || el.localName === 'tuplet') inspectLayer(el);
+        else if (el.localName !== 'space') hasOther = true;
+      }
+    };
+    for (const m of measures) {
+      for (const st of m.children) {
+        if (st.localName !== 'staff' || st.getAttribute('n') !== staffN) continue;
+        seen = true;
+        for (const layer of st.children) {
+          if (layer.localName === 'layer') inspectLayer(layer);
+        }
+      }
+    }
+    if (!seen || hasOther) return 'music';
+    if (hasMSpace && !hasRest) return 'mspace';
+    if (hasRest) return 'rest';
+    return 'music';
+  };
+  const pinStaff = (renderDoc, ns, measures, staffN) => {
+    // Prefer a measure whose staff carries <mRest/> (zero vertical shift).
+    const staves = measures
+      .map((m) => [...m.children].find((c) => c.localName === 'staff' && c.getAttribute('n') === staffN))
+      .filter(Boolean);
+    const target = staves.find((st) =>
+      [...st.children].some((l) => l.localName === 'layer' && [...l.children].some((e) => e.localName === 'mRest')))
+      || staves[0];
+    if (!target) return;
+    const maxLayer = [...target.children]
+      .filter((c) => c.localName === 'layer')
+      .reduce((max, l) => Math.max(max, Number(l.getAttribute('n')) || 0), 0);
+    const layer = renderDoc.createElementNS(ns, 'layer');
+    layer.setAttribute('n', String(Math.max(maxLayer + 1, 99)));
+    const note = renderDoc.createElementNS(ns, 'note');
+    note.setAttribute('visible', 'false');
+    layer.append(note);
+    target.append(layer);
+  };
+
+  const hasCondensed = collectSystems(doc).some((measures) => {
+    const nums = staffNumbers(measures);
+    const mspaceCount = nums.filter((n) => staffKind(measures, n) === 'mspace').length;
+    return mspaceCount > 0 && mspaceCount < nums.length;
+  });
+  if (!hasCondensed) return { condense: false, renderText: serialized };
+
+  const renderDoc = doc.cloneNode(true);
+  const ns = renderDoc.documentElement.namespaceURI || MEI_NS;
+  // Verovio's condense:'auto' skips flat <staffGrp> scores unless <scoreDef optimize="true">.
+  for (const scoreDef of renderDoc.getElementsByTagName('scoreDef')) {
+    if (scoreDef.parentElement?.localName === 'score' || scoreDef.getAttribute('optimize') === 'false') {
+      scoreDef.setAttribute('optimize', 'true');
+    }
+  }
+  for (const measures of collectSystems(renderDoc)) {
+    const nums = staffNumbers(measures);
+    const kinds = nums.map((n) => [n, staffKind(measures, n)]);
+    const mspaceCount = kinds.filter(([, kind]) => kind === 'mspace').length;
+    if (nums.length && mspaceCount === nums.length) {
+      // Never let a system collapse to zero staves.
+      pinStaff(renderDoc, ns, measures, nums[0]);
+      continue;
+    }
+    for (const [n, kind] of kinds) {
+      if (kind === 'rest') pinStaff(renderDoc, ns, measures, n);
+    }
+  }
+  return { condense: true, renderText: new XMLSerializer().serializeToString(renderDoc) };
 }
 
 function readModel(work, text, url) {
@@ -120,6 +241,7 @@ function readModel(work, text, url) {
     bars.forEach((bar) => model.noted.add(bar.id));
     return { id: xmlId(el), label: el.getAttribute('label') || el.getAttribute('type') || '', targets, bars, paras: [...el.getElementsByTagName('p')] };
   });
+  Object.assign(model, prepareRenderMei(doc, text, CONFIG?.verovio));
   return model;
 }
 
@@ -138,7 +260,9 @@ function scoreMessage(text) {
 function setStatus(text, id = '') {
   const code = document.createElement('code');
   code.textContent = id;
-  $('status').replaceChildren(id ? `${text} · ` : text, code);
+  const out = $('status');
+  out.replaceChildren(id ? `${text} · ` : text, code);
+  out.title = id ? `${text} · ${id}` : text;
 }
 
 // Tabs, or a select when the site has many works (the builder chose the element).
@@ -169,7 +293,11 @@ async function showWork(id) {
   scoreMessage(`Loading ${workName(work)}…`);
   const model = await getModel(work);
   if (token !== workToken) return;
-  toolkit.loadData(model.text);
+  const options = model.condense
+    ? { ...CONFIG.verovio, condense: 'auto', condenseFirstPage: CONFIG.verovio.condenseFirstPage ?? true }
+    : CONFIG.verovio;
+  toolkit.setOptions(options);
+  if (!toolkit.loadData(model.renderText)) throw new Error(`Verovio could not load ${workName(work)}.`);
   model.pageCount = toolkit.getPageCount();
   Object.assign(state, { work: id, model, pinned: null, annot: null });
   if ($('works').localName === 'select') $('works').value = id;
@@ -544,14 +672,18 @@ function bindUi() {
     showFacsView(false);
   });
   const canvas = $('facs-canvas');
+  let resizeFrame = 0;
   observeDevicePixels(new ResizeObserver(([entry]) => {
     const [width, height] = entryPixels(entry);
     // A canvas collapsed by clear() stays so: redrawing a failed page would retry it for ever.
-    if (width && height && (width !== canvas.width || height !== canvas.height)) renderFacsimile();
+    if (!width || !height || (width === canvas.width && height === canvas.height)) return;
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => renderFacsimile());
   }), canvas);
 }
 
 async function main() {
+  $('status').title = $('status').textContent;
   readSettings();
   bindUi();
   applySettings();
@@ -570,4 +702,4 @@ async function main() {
   facs?.restore();
 }
 
-main();
+if (CONFIG) main();
