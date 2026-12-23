@@ -14,6 +14,36 @@ hooks:
 
 theme:
   name: material
+  features:
+    - navigation.tabs
+    - navigation.top
+    - navigation.tracking
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/egorpol/camat_v2
+      name: CAMAT on GitHub
+    - icon: fontawesome/brands/github
+      link: https://github.com/analyse-hfm-weimar
+      name: analyse-hfm-weimar on GitHub
+    - icon: simple/pypi
+      link: https://pypi.org/project/camat/
+      name: CAMAT on PyPI
 
 extra_css:
   - stylesheets/extra.css
@@ -76,6 +106,7 @@ nav:
       - Backend and specialized parsing: tutorial.md
   - API reference:
       - Overview: reference.md
+      - CLI reference: cli.md
       - API:
           - Top-level API: api/camat.md
           - Analysis utils: api/analysis_utils.md
@@ -85,7 +116,9 @@ nav:
           - Binary roundtrip: api/binary_roundtrip.md
           - Conversion: api/conversion.md
           - Edition and IIIF pipeline: api/edition_pipeline.md
+          - Collation: api/collation.md
           - MEI consistency and cleanup: api/mei_consistency.md
+          - Notebook workspace: api/notebook_workspace.md
           - MEI facsimile viewer: api/facsimile_viewer.md
           - Facsimile columns: api/facsimile_table.md
           - Mensural utils: api/mensural_utils.md

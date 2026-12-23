@@ -164,6 +164,24 @@ enables this check; `editorial_diagnostics` alone does not.
         - strip_accid_ges_text
         - main
 
+### Editorial branch selection
+
+`camat.mei_editorial` is a standard-library-only internal helper. It is not
+exported from `camat.__init__`. Parsers and checkers use it to select one
+branch per `<choice>`, `<app>`, or `<subst>`. The default is the first child
+element for `<choice>` and `<subst>`. For `<app>`, it prefers the first
+`<lem>`, then the first `<rdg>`, then the first child element.
+
+::: camat.mei_editorial
+    options:
+      members:
+        - select_editorial_branch
+        - iter_selected_children
+        - iter_selected_elements
+        - selected_itertext
+        - unselected_editorial_element_ids
+        - resolve_editorial_containers_in_tree
+
 ## Workflow and report helpers
 
 ::: camat.mei_consistency_workflow

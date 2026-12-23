@@ -199,7 +199,7 @@ camat ships a JSON Schema of this format, `camat/schemas/site.schema.json`.
 Editors such as VS Code then complete the keys and mark mistakes:
 
 ```json
-"$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.8/camat/schemas/site.schema.json"
+"$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.13/camat/schemas/site.schema.json"
 ```
 
 The schema checks keys, types and patterns. The build checks the rest: that
@@ -324,10 +324,11 @@ is an example.
 
 ## Finished examples
 
-Two editions in [Edition corpora](edition-corpora.md) publish viewers of this
-kind. They came before the template and keep their own code, with
-edition-specific additions:
+These [edition corpora](edition-corpora.md) publish viewers with
+edition-specific features:
 
+- [Scheidt, *Tabulatura Nova*, DdT vol. 1](https://egorpol.github.io/DdT_1_vol_1/)
+  ([repository](https://github.com/egorpol/DdT_1_vol_1)).
 - [Webern, *Variations for Piano*, Op. 27](https://egorpol.github.io/webern_op27/)
   ([repository](https://github.com/egorpol/webern_op27)): a PDF facsimile.
   Visitors confirm that the print is in the public domain where they are,
@@ -335,6 +336,9 @@ edition-specific additions:
 - [Buxtehude, instrumental works, DdT vol. 11](https://egorpol.github.io/DdT_1_vol_11/)
   ([repository](https://github.com/egorpol/DdT_1_vol_11)): IIIF images from
   the Bayerische Staatsbibliothek, with source excerpts in the notes.
+- [Schering, *Instrumentalkonzerte deutscher Meister*, DdT vol. 29/30](https://egorpol.github.io/DdT_1_vol_29_30/)
+  ([repository](https://github.com/egorpol/DdT_1_vol_29_30)): the combined
+  Pisendel and Hasse concertos.
 
 ## Limits
 
@@ -348,5 +352,5 @@ edition-specific additions:
   visitor's browser.
 - No audio player. [Playback data](playback.md) covers what the MEI needs
   for one.
-- The built files are not a stable interface. A project that changes them
-  keeps its own copy, as the two examples do.
+- Projects that customize the generated files maintain their own copies
+  because the built files can change between versions.

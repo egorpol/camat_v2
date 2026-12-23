@@ -42,6 +42,7 @@ general validation read-only; optional legacy rewrite helpers stay in
 | combine and check in one run, with extra flags                                       | [`mei_consistency_checks.ipynb`](../../notebooks/mei_consistency_checks.ipynb) |
 | check corrected full-score files with optional rewrite/cleanup flags                 | [`mei_corrected_full_checks.ipynb`](../../CAMAT_old/mei_corrected_full_checks.ipynb)                         |
 | make an MEI file play correctly: sounding pitch, instruments and tempo               | [Playback data](playback.md) |
+| compare MEI with the source facsimile and preview proposed edits                    | [Measure-by-measure collation](collation-workflow.md) (`camat-collate`) |
 | publish finished MEI as a static web edition with notes and facsimile                | [From MEI to a web edition](web-edition.md) ([`mei_web_edition.ipynb`](../../notebooks/mei_web_edition.ipynb))                               |
 | confirm corrected readings against the source, one card per question                | [Review pages](review-pages.md) |
 | see the editions that motivated this tooling                                         | [Edition corpora](edition-corpora.md)                                                                                                       |
@@ -124,6 +125,13 @@ assembled and corrected. That work includes:
 - links from encoded measures to image regions;
 - MEI consistency and page-coverage checks;
 - interactive inspection of notation and facsimile alignment.
+
+With linked measure zones, use [measure-by-measure collation](collation-workflow.md)
+to compare the current score with the source. `camat-review-page` v2 presents
+the facsimile, current MEI, and proposed MEI together so an editor can decide
+which changes to apply. After review and validation, `camat-build-site` packages
+the finished MEI for readers. See [Review pages](review-pages.md) and
+[From MEI to a web edition](web-edition.md).
 
 These are **editorial tasks** within the same workflow as conversion.
 Conversion imports one symbolic encoding into another; editorial review

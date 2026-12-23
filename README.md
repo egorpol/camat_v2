@@ -88,8 +88,11 @@ Parsed 8 notes
 default parser for common-notation MEI. Convert other formats first, then
 parse the resulting MEI.
 
-Command-line tools such as `camat-convert`, `camat-check-mei`, and
-`camat-fetch-tutorials` are installed with the package.
+Command-line tools installed with the package include `camat-fetch-tutorials`
+for the notebooks, `camat-convert` for format conversion, and `camat-check-mei`
+and `camat-validate-mei` for checking scores. Use `camat-collate` to compare a
+score with its facsimile, `camat-review-page` to review readings, and
+`camat-build-site` to publish a static edition.
 
 ## What's in this repository
 
@@ -121,17 +124,19 @@ camat_v2/
 | [Getting started](https://camat-v2.readthedocs.io/en/stable/getting-started/)     | Three workflows, installation, offline example, and Jupyter setup |
 | [Cloud notebooks](https://camat-v2.readthedocs.io/en/stable/cloud-notebooks/)     | Jupyter4NFDI and Colab: copy tutorials without a full clone      |
 | [Notebook roadmap](https://camat-v2.readthedocs.io/en/stable/notebooks/)          | Independent learning tracks for editing, parsing, and analysis                             |
+| [Edition corpora](https://camat-v2.readthedocs.io/en/stable/guides/edition-corpora/) | Active editions, raw OMR, and planned DdT volumes |
 | [API reference](https://camat-v2.readthedocs.io/en/stable/reference/)             | Python modules and entry points                                      |
+| [CLI reference](https://camat-v2.readthedocs.io/en/stable/cli/)                   | Usage, options, and requirements for all 19 commands |
 | [Known limitations](https://camat-v2.readthedocs.io/en/stable/known-limitations/) | Supported notation and experimental features                         |
 
 For bugs and suggestions, use [GitHub Issues](https://github.com/egorpol/camat_v2/issues).
 See [Contributing](CONTRIBUTING.md) to work on the project.
 
-The current checkout's [general MEI validation guide](docs/guides/mei-validation.md)
-documents `camat-validate-mei`, RELAX NG/Schematron, dependencies and execution
-records. These development changes are not yet part of a published release;
-install this checkout with `python -m pip install -e '.[validation]'` and provide
-`xmllint` separately. DdT publication policy is maintained in the corpus.
+For `camat-validate-mei`, install the validation extra with
+`pip install 'camat[validation]'` and put `xmllint` on `PATH`. Setup, checks,
+and execution records are described in the published
+[general MEI validation guide](https://camat-v2.readthedocs.io/en/stable/guides/mei-validation/).
+The DdT corpora maintain their own publication policies.
 
 ## Authors and origins
 
@@ -144,6 +149,8 @@ under [About CAMAT](https://camat-v2.readthedocs.io/en/stable/about/#student-ass
 The acronym was chosen in 2021–2022 for a basic MusicXML parsing tool;
 see the [earlier project and tutorials](https://analyse.hfm-weimar.de/doku.php?id=en:noten).
 The current MEI-centred toolbox is a new implementation with a broader scope.
+The institutional GitHub hub is
+[`analyse-hfm-weimar`](https://github.com/analyse-hfm-weimar).
 
 ## Funding, citation, and license
 

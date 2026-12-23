@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased][Unreleased]
 
+## [0.2.13][0.2.13] - 2026-12-23
+
+### Added
+
+- `camat-review-page` v2 builds a three-pane facsimile, current MEI, and
+  proposed MEI review before edits are applied. Build it from a
+  `review-v2.schema.json` spec or pass `--run` to build it from a collation run.
+  The page includes XML diffs, filters, batch triage, and a decision export.
+- The deterministic `camat-collate` CLI has zero LLM runtime dependencies.
+  Its `fetch-pages`, `prep`, `zoom`, `prepare-phase2`, `preview`, `review`,
+  `apply`, and `init-templates` subcommands cover page caching, measure-level
+  comparison, guarded proposals, and transactional application of editorial
+  decisions. Bundled JSON schemas define audit, verification, patch, and review
+  data. The thin files in `camat/validation_templates/` support external audits.
+- The documentation includes a consolidated reference for all 19 CLI commands
+  and API pages for `camat.collation` and `camat.notebook_workspace`.
+- `scripts/check_verovio_pin.py` checks the web-edition Verovio pin, can verify
+  its SRI online, and can update the pin and guide together.
+
+### Changed
+
+- The web-edition template pins Verovio 6.4.1 with SRI. It condenses only
+  `<mSpace/>` measures, updates spacing and justification defaults, uses
+  `setStatus()` for viewer messages, and schedules resize work with
+  `requestAnimationFrame`.
+- `camat-fetch-tutorials` and `camat.notebook_workspace` use GitHub's public
+  `github.com/.../archive/refs/...tar.gz` URLs so source downloads can follow
+  repository redirects after future transfers.
+- Read the Docs now describes the current edition corpora and planned DdT I
+  editions, links the institutional hub, and expands the editorial and corpus
+  maintenance references. The Material theme adds navigation tabs, search
+  suggestions and highlighting, code copying, and light and dark modes. The
+  README points to the published MEI validation guide.
+
 ## [0.2.12][0.2.12] - 2026-11-20
 
 ### Fixed
@@ -1246,7 +1280,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/egorpol/camat_v2/compare/v0.2.12...HEAD
+[Unreleased]: https://github.com/egorpol/camat_v2/compare/v0.2.13...HEAD
+[0.2.13]: https://github.com/egorpol/camat_v2/compare/v0.2.12...v0.2.13
 [0.2.12]: https://github.com/egorpol/camat_v2/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/egorpol/camat_v2/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/egorpol/camat_v2/compare/v0.2.9...v0.2.10

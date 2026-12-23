@@ -129,7 +129,18 @@ def site_config(root: Path, **changes) -> Path:
 
 
 @pytest.fixture
-def example(tmp_path: Path) -> Path:
+def example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    git_root = we._git_root
+
+    def example_git_root(path: Path) -> Path | None:
+        root = git_root(path)
+        # Honor repository markers created inside the example, independent of
+        # where pytest's temporary directories live.
+        if path.is_relative_to(tmp_path) and root in tmp_path.parents:
+            return None
+        return root
+
+    monkeypatch.setattr(we, "_git_root", example_git_root)
     chain(tmp_path)
     return tmp_path
 

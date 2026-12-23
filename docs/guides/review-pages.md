@@ -77,7 +77,7 @@ Save this as `review.json` beside `work.mei` and `page.png`:
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.9/camat/schemas/review.schema.json",
+  "$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.13/camat/schemas/review.schema.json",
   "title": "Corrections to confirm",
   "storage_key": "corrections-round-1",
   "description": "<p>Compare each corrected reading with the print, then copy your summary.</p>",
@@ -192,7 +192,8 @@ At the top level:
   `header: none` and `breaks: auto` for these excerpts. Values may be text,
   numbers or booleans.
 - `crop` sets `padding` and `size`, described below.
-- `version` is optional; `1` is the only version and the default.
+- `version` defaults to `1` for specs with `cards`. Set it to `2` for
+  pre-apply three-pane collation specs using `review-v2.schema.json`.
 - `$schema` is an optional schema URL or path for editors.
 
 Each card has:
@@ -272,9 +273,15 @@ without it, paths are relative to the current folder. The report contains
 
 ## Version 2 collation specs (`review-v2.schema.json`)
 
-For pre-apply collation reviews, pass a version 2 JSON spec (`"version": 2`,
-validated against `camat/schemas/review-v2.schema.json`) or build directly from
-a `camat-collate` run folder:
+For pre-apply collation reviews, pass a JSON spec with `"version": 2` and
+the version 2 schema URL for editor validation. If both `version` and `cards`
+are absent, the builder infers version 2.
+
+```json
+"$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.13/camat/schemas/review-v2.schema.json"
+```
+
+You can also build directly from a `camat-collate` run folder.
 
 ```bash
 camat-review-page --run validation/runs/work-pass validation/runs/work-pass/review-v1

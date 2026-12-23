@@ -6,10 +6,18 @@ title: API reference
 
 Start with the [top-level API](api/camat.md) for common entry points available
 through `import camat`. The pages below contain the full module documentation.
+Use the [CLI reference](cli.md) for installed commands and their options.
+
+## Set up the tutorials
+
+- [Notebook workspace](api/notebook_workspace.md): fetch and locate tutorials
+  and activate a workspace for the notebook session.
 
 ## Handle and inspect MEI
 
 - [Edition and IIIF pipeline](api/edition_pipeline.md): facsimile integration and edition preparation.
+- [Collation](api/collation.md): prepare facsimile and score comparisons, review
+  proposed edits, and apply editorial decisions.
 - [MEI consistency and cleanup](api/mei_consistency.md): general validation,
   Schematron, resources, execution records and legacy maintenance helpers.
   Start with the [validation guide](guides/mei-validation.md) for setup and results.

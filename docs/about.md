@@ -38,6 +38,14 @@ tutorials describe the predecessor. For the current toolbox, use
 The current editorial tools grew out of work on the
 [edition corpora](guides/edition-corpora.md).
 
+## Organization and teaching
+
+The [analyse-hfm-weimar GitHub organization](https://github.com/analyse-hfm-weimar)
+is the institutional hub. The [HfM Weimar analysis wiki](https://analyse.hfm-weimar.de/)
+hosts teaching resources on computer-assisted music analysis. The WS 2026/27
+seminar *Von der digitalen Edition zur computergestützten Musikanalyse* has
+its own materials at [`camat_lectures`](https://egorpol.github.io/camat_lectures/).
+
 ## Funding
 
 CAMAT is funded by the German Research Foundation (DFG), programme
