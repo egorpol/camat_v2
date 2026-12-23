@@ -544,9 +544,10 @@ def _diff_html(xml_diff: str, visual_expected: bool) -> str:
         cls = {"-": "removed", "+": "added"}.get(line[:1], "context")
         lines.append(f'<span class="{cls}">{_esc(line)}</span>')
     default_open = " open data-default-open" if not visual_expected else ""
+    diff_body = "\n".join(lines)
     return (
         f'<details class="xmldiff"{default_open}><summary>XML diff</summary>'
-        f'<pre aria-label="Exact XML diff">{"\n".join(lines)}</pre></details>'
+        f'<pre aria-label="Exact XML diff">{diff_body}</pre></details>'
     )
 
 
