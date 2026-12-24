@@ -59,7 +59,8 @@ LABELS = {
 # The layout of camat's facsimile notebook: one rendered page per encoded page.
 VEROVIO_OPTIONS = {
     "breaks": "encoded", "adjustPageHeight": True, "footer": "none", "svgViewBox": True, "condense": "none",
-    "scale": 35, "spacingLinear": 0.25, "spacingNonLinear": 0.6, "minLastJustification": 0,
+    "scale": 35, "spacingLinear": 0.25, "spacingNonLinear": 0.6,
+    "spacingStaff": 14, "spacingBraceGroup": 16, "dynamDist": 1.5, "minLastJustification": 0,
 }
 
 _KEYS = {"$schema", "version", "title", "description", "heading", "subtitle", "lang", "storage_prefix", "links",

@@ -1,0 +1,270 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "camat review page spec (v2 — 3-pane collation review)",
+  "description": "Spec of camat-review-page (camat.review_page), version 2. Defaults to a 3-pane pre-apply collation layout (Facsimile -> Current MEI -> Proposed MEI) with finding cards, filters, batch triage, compact XML diffs, lightbox navigation, and Copy summary.",
+  "type": "object",
+  "required": ["title", "storage_key", "findings"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "URL or path of this schema, for editors; the build ignores it."
+    },
+    "version": {
+      "const": 2,
+      "description": "Spec version 2 (pre-apply 3-pane collation review)."
+    },
+    "title": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "Page title and heading."
+    },
+    "subtitle": {
+      "type": "string",
+      "description": "Plain-text lead line under the heading (escaped)."
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional trusted HTML introduction under the heading."
+    },
+    "summary_header": {
+      "type": "string",
+      "description": "First header line emitted by Copy summary. Defaults to the page title."
+    },
+    "storage_key": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "description": "Key of this review's marks and notes in localStorage. Give each review its own."
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Column captions.",
+      "properties": {
+        "source": {"type": "string", "default": "Facsimile"},
+        "current": {"type": "string", "default": "Current MEI"},
+        "proposed": {"type": "string", "default": "Proposed MEI"}
+      }
+    },
+    "categories": {
+      "type": "object",
+      "additionalProperties": {"type": "string"},
+      "description": "Optional map of category key to display label."
+    },
+    "conventions": {
+      "type": "array",
+      "description": "Active edition/corpus conventions shown in a top callout box.",
+      "items": {
+        "type": "object",
+        "required": ["code", "text"],
+        "additionalProperties": false,
+        "properties": {
+          "code": {"type": "string", "minLength": 1},
+          "text": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "stats": {
+      "type": "array",
+      "description": "Summary KPI tiles shown above the filter toolbar.",
+      "items": {
+        "type": "object",
+        "required": ["value", "label"],
+        "additionalProperties": false,
+        "properties": {
+          "value": {"type": "string", "minLength": 1},
+          "label": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "rechecks": {
+      "type": "array",
+      "description": "Rechecked false-positive notes displayed in a top info banner.",
+      "items": {
+        "type": "object",
+        "required": ["label", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "label": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1},
+          "evidence": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "rejected": {
+      "type": "array",
+      "description": "Rejected candidate findings shown in a collapsed table at the bottom.",
+      "items": {
+        "type": "object",
+        "required": ["id", "location", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "location": {"type": "string"},
+          "staff": {"type": "string"},
+          "category": {"type": "string"},
+          "claim": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "prefilled": {
+      "type": "object",
+      "additionalProperties": {"type": "string"},
+      "description": "Optional map of finding id -> default decision (applied only when localStorage has no saved decision)."
+    },
+    "marks_file": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional path (relative to spec) to a partial Copy-summary marks file used to prefill decisions."
+    },
+    "systems": {
+      "type": "array",
+      "description": "Optional system list to also generate all_systems.html beside index.html.",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "source_image", "current_image"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+          "label": {"type": "string", "minLength": 1},
+          "source_image": {"type": "string", "minLength": 1},
+          "current_image": {"type": "string", "minLength": 1},
+          "findings": {"type": "array", "items": {"type": "string"}},
+          "audited": {"type": "boolean", "default": true}
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 0,
+      "items": {"$ref": "#/definitions/finding"}
+    }
+  },
+  "definitions": {
+    "choice": {
+      "type": "object",
+      "required": ["value", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "value": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$"},
+        "label": {"type": "string", "minLength": 1}
+      }
+    },
+    "image_ref": {
+      "type": "object",
+      "required": ["src"],
+      "additionalProperties": false,
+      "properties": {
+        "src": {"type": "string", "minLength": 1},
+        "caption": {"type": "string"},
+        "full_src": {"type": "string", "minLength": 1},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1}
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": ["id", "label", "source", "current"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+          "description": "Unique finding id (e.g. P001, F001)."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Card heading."
+        },
+        "measure": {
+          "type": ["integer", "string"],
+          "description": "Primary measure number or label (used in Copy summary)."
+        },
+        "measure_end": {
+          "type": ["integer", "string", "null"],
+          "description": "Optional end measure for multi-measure findings."
+        },
+        "staff": {
+          "type": "string",
+          "description": "Staff label or numbers."
+        },
+        "category": {
+          "type": "string",
+          "default": "other",
+          "description": "Finding category key (e.g. pitch, accidental, figured_bass, print_note)."
+        },
+        "severity": {
+          "enum": ["high", "medium", "low"],
+          "default": "medium"
+        },
+        "confidence": {
+          "type": "string",
+          "description": "Confidence label (e.g. high, medium, low)."
+        },
+        "verdict": {
+          "type": "string",
+          "description": "Verification status badge (e.g. confirmed, revised, unverified)."
+        },
+        "print_note": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when this card records a source print quirk rather than an encoding edit (uses 2-pane layout and print-note choices by default)."
+        },
+        "source_reading": {"type": "string"},
+        "current_reading": {"type": "string"},
+        "proposed_fix": {"type": "string"},
+        "verifier_note": {"type": "string"},
+        "xml_ids": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "source": {"$ref": "#/definitions/image_ref"},
+        "current": {"$ref": "#/definitions/image_ref"},
+        "proposed": {
+          "anyOf": [
+            {"$ref": "#/definitions/image_ref"},
+            {"type": "null"}
+          ],
+          "description": "Proposed MEI render image. When omitted on a non-print-note finding, displays a placeholder."
+        },
+        "xml_diff": {
+          "type": "string",
+          "description": "Compact unified XML diff shown in a collapsible block beneath the 3 panes."
+        },
+        "proposal_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8,64}$",
+          "description": "Content hash binding review approvals in Copy summary to the exact reviewed proposal."
+        },
+        "visual_expected": {
+          "type": "boolean",
+          "default": true,
+          "description": "When false, auto-expands xml_diff and shows an XML metadata only badge."
+        },
+        "deleted_ids": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "xml:ids deleted by the proposal (used for deletion badges)."
+        },
+        "highlight_ids": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "xml:ids highlighted in the proposed render."
+        },
+        "choices": {
+          "type": "array",
+          "minItems": 2,
+          "items": {"$ref": "#/definitions/choice"},
+          "description": "Override radio options for this card."
+        },
+        "extras": {
+          "type": "array",
+          "items": {"$ref": "#/definitions/image_ref"},
+          "description": "Additional witness or full-page images shown under the 3 panes."
+        }
+      }
+    }
+  }
+}

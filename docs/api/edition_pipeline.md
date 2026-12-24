@@ -175,7 +175,27 @@ Build a local page to confirm corrected readings against the source; see
 
 ## Corpus maintenance
 
-The migrated metadata, volume-page, and cleanup utilities remain available as
-`camat.fetch_bsb_metadata`, `camat.generate_volume_pages`, and
-`camat.corpus_cleanup`. Cleanup is a dry run unless `--run` is supplied and
-still asks for confirmation before deleting anything.
+Fetch BSB manifest metadata for inventory CSVs and volume documentation, or
+inspect intermediate files for cleanup. Cleanup defaults to a dry run and
+asks for confirmation before deleting files with `--run`.
+
+::: camat.corpus_cleanup
+    options:
+      members:
+        - collect_deletions
+        - main
+
+::: camat.fetch_bsb_metadata
+    options:
+      members:
+        - read_input_rows
+        - fetch_manifest
+        - build_row
+        - main
+
+::: camat.generate_volume_pages
+    options:
+      members:
+        - extract_meta
+        - build_markdown
+        - main

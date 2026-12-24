@@ -48,6 +48,10 @@ corpus metadata, facsimile links, measure zones, validation, and corrections.
 Those helpers were developed while encoding the
 [edition corpora](guides/edition-corpora.md).
 
+Use `camat-collate` to compare MEI measures against a facsimile,
+`camat-review-page` to review proposed readings, and `camat-build-site` to
+publish a static web edition. See the [CLI reference](cli.md) for command usage.
+
 Conversion is part of this preparation. It imports other symbolic encodings
 into MEI: Verovio writes the final MEI, with Music21 or MuseScore acting as an
 earlier bridge where needed. The generated score must still be inspected,

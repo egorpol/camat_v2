@@ -6,7 +6,7 @@ title: From MEI to a web edition
 `camat-build-site` turns finished MEI files into a static web edition: a
 folder of files that any web host can serve, GitHub Pages included. Visitors'
 browsers render each work with Verovio at its encoded page and system breaks.
-The editorial notes (`<annot>`) appear beside the score, and the facsimile,
+The editorial notes (`<annot>`) appear below the score, and the facsimile,
 when there is one, appears next to it with a zone for every bar. Hovering a
 symbol shows its bar and `xml:id`, and a link such as `#suite/10` opens a bar.
 
@@ -160,18 +160,46 @@ A footer with a link:
 | `bar_boxes` | Bar boxes |
 | `hint` | Hover a bar or a symbol to see its bar number and xml:id. |
 
-The Verovio defaults are those of the facsimile notebook: `breaks: encoded`,
-`adjustPageHeight`, `footer: none`, `svgViewBox`, `condense: none`,
-`scale: 35`, `spacingLinear: 0.25`, `spacingNonLinear: 0.6` and
+The Verovio defaults are those of the facsimile notebook with extra vertical
+breathing: `breaks: encoded`, `adjustPageHeight`, `footer: none`, `svgViewBox`,
+`condense: none`, `scale: 35`, `spacingLinear: 0.25`, `spacingNonLinear: 0.6`,
+`spacingStaff: 14`, `spacingBraceGroup: 16`, `dynamDist: 1.5` and
 `minLastJustification: 0`. Set `"minLastJustification": 0.8` when the print
 leaves its last systems short (see
 [Check and view](pdf-facsimiles.md#8-check-and-view)).
+
+Under the default `breaks: encoded` and `condense: none`, if a work uses
+whole-system `<mSpace/>` staves to omit instruments from a printed system, the
+viewer automatically condenses those `<mSpace/>` staves while keeping printed
+`<mRest/>` / `<rest/>` staves visible (working on a cloned DOM so the archival
+MEI is unchanged). Setting `"condense"` to another value in `"verovio"` (for
+example `"auto"` or `"encoded"`) bypasses that helper and passes your setting
+straight to Verovio.
+
+The default page width (`2100`, Verovio's own default) suits 2-staff and
+standard chamber prints. For wide folio or orchestral prints with long systems
+or left instrument labels, override `"verovio"` in `site.json` (typical values:
+`pageWidth: 2800`–`3200`, `pageMarginLeft: 100`–`120`, `pageMarginRight: 70`,
+`spacingLinear: 0.25`–`0.28`):
+
+```json
+"verovio": {
+  "pageWidth": 2800,
+  "pageMarginLeft": 120,
+  "pageMarginRight": 70,
+  "spacingLinear": 0.28
+}
+```
+
+Projects that customize the built `viewer.css` for folio scores can also widen
+the container and score column (e.g., `max-width: 1760px` and
+`grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr)`).
 
 camat ships a JSON Schema of this format, `camat/schemas/site.schema.json`.
 Editors such as VS Code then complete the keys and mark mistakes:
 
 ```json
-"$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.8/camat/schemas/site.schema.json"
+"$schema": "https://raw.githubusercontent.com/egorpol/camat_v2/v0.2.13/camat/schemas/site.schema.json"
 ```
 
 The schema checks keys, types and patterns. The build checks the rest: that
@@ -287,7 +315,7 @@ and facsimile pages.
 ## Publish
 
 Any static web host can serve the folder as it is. Visitors need an internet
-connection: Verovio 6.3.0 loads from jsDelivr with a Subresource Integrity
+connection: Verovio 6.4.1 loads from jsDelivr with a Subresource Integrity
 check. pdf.js 6.3.289, needed only when a site offers the PDF, loads from
 jsDelivr without one. For GitHub Pages, build into `_site` in a
 GitHub Actions workflow and deploy that folder;
@@ -296,10 +324,11 @@ is an example.
 
 ## Finished examples
 
-Two editions in [Edition corpora](edition-corpora.md) publish viewers of this
-kind. They came before the template and keep their own code, with
-edition-specific additions:
+These [edition corpora](edition-corpora.md) publish viewers with
+edition-specific features:
 
+- [Scheidt, *Tabulatura Nova*, DdT vol. 1](https://egorpol.github.io/DdT_1_vol_1/)
+  ([repository](https://github.com/egorpol/DdT_1_vol_1)).
 - [Webern, *Variations for Piano*, Op. 27](https://egorpol.github.io/webern_op27/)
   ([repository](https://github.com/egorpol/webern_op27)): a PDF facsimile.
   Visitors confirm that the print is in the public domain where they are,
@@ -307,6 +336,9 @@ edition-specific additions:
 - [Buxtehude, instrumental works, DdT vol. 11](https://egorpol.github.io/DdT_1_vol_11/)
   ([repository](https://github.com/egorpol/DdT_1_vol_11)): IIIF images from
   the Bayerische Staatsbibliothek, with source excerpts in the notes.
+- [Schering, *Instrumentalkonzerte deutscher Meister*, DdT vol. 29/30](https://egorpol.github.io/DdT_1_vol_29_30/)
+  ([repository](https://github.com/egorpol/DdT_1_vol_29_30)): the combined
+  Pisendel and Hasse concertos.
 
 ## Limits
 
@@ -320,5 +352,5 @@ edition-specific additions:
   visitor's browser.
 - No audio player. [Playback data](playback.md) covers what the MEI needs
   for one.
-- The built files are not a stable interface. A project that changes them
-  keeps its own copy, as the two examples do.
+- Projects that customize the generated files maintain their own copies
+  because the built files can change between versions.

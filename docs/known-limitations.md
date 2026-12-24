@@ -43,9 +43,10 @@ categories. Current limits include:
   without fetching their documents. Schematron inputs must be self-contained;
   external include graphs are rejected.
 - Rhythm diagnostics cover common written durations, dots, enclosing tuplets,
-  meter changes, grace exclusion and `metcon="false"`. Timing through editorial
-  alternatives such as `choice`/`app`, duration defaults and additive durations
-  is not comprehensively supported. Review those findings in their score context.
+  meter changes, grace exclusion and `metcon="false"`. Since v0.2.12 they follow
+  one default branch in each `<choice>`, `<app>`, or `<subst>`. Non-default
+  reading selection, duration defaults, and additive durations remain limits.
+  Review those findings in their score context.
   Separate tie-continuity, accidental-consistency and source-comparison passes
   are not implemented.
 - CAMAT parsing verifies that a consumer returns nonempty tables and records

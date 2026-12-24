@@ -173,10 +173,11 @@ def _parse_github_repo(repo: str) -> tuple[str, str] | None:
 
 def _github_archive_urls(owner: str, name: str, ref: str) -> list[str]:
     quoted = urllib.parse.quote(ref, safe="")
-    base = f"https://codeload.github.com/{owner}/{name}/tar.gz"
+    # GitHub's repository URL can redirect after a transfer.
+    base = f"https://github.com/{owner}/{name}/archive"
     return [
-        f"{base}/refs/tags/{quoted}",
-        f"{base}/refs/heads/{quoted}",
+        f"{base}/refs/tags/{quoted}.tar.gz",
+        f"{base}/refs/heads/{quoted}.tar.gz",
     ]
 
 

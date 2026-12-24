@@ -14,6 +14,7 @@ from camat.facsimile_viewer import resolve_mei_source_info
 from camat.notebook_workspace import (
     WORKSPACE_ENV,
     _extract_tutorial_archive,
+    _github_archive_urls,
     _parse_github_repo,
     activate_workspace,
     fetch_tutorial_workspace,
@@ -176,6 +177,13 @@ def test_extract_tutorial_archive_keeps_tutorial_paths(tmp_path: Path) -> None:
     assert not (dest / "escaped.txt").exists()
 
 
+def test_github_archive_urls_escape_ref() -> None:
+    assert _github_archive_urls("egorpol", "camat_v2", "beta/0.2.13") == [
+        "https://github.com/egorpol/camat_v2/archive/refs/tags/beta%2F0.2.13.tar.gz",
+        "https://github.com/egorpol/camat_v2/archive/refs/heads/beta%2F0.2.13.tar.gz",
+    ]
+
+
 def test_fetch_tutorial_workspace_uses_github_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -185,7 +193,7 @@ def test_fetch_tutorial_workspace_uses_github_archive(
     def fake_urlopen(request, timeout=0):
         url = request.full_url
         calls.append(url)
-        if url.endswith("/refs/heads/main"):
+        if url.endswith("/refs/heads/main.tar.gz"):
             return io.BytesIO(payload)
         raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
 
@@ -207,8 +215,8 @@ def test_fetch_tutorial_workspace_uses_github_archive(
     assert (dest / "notebooks" / "demo.ipynb").is_file()
     assert not (dest / "CAMAT_old").exists()
     assert calls == [
-        "https://codeload.github.com/egorpol/camat_v2/tar.gz/refs/tags/main",
-        "https://codeload.github.com/egorpol/camat_v2/tar.gz/refs/heads/main",
+        "https://github.com/egorpol/camat_v2/archive/refs/tags/main.tar.gz",
+        "https://github.com/egorpol/camat_v2/archive/refs/heads/main.tar.gz",
     ]
     again = fetch_tutorial_workspace(
         dest,
@@ -228,7 +236,7 @@ def test_github_archive_falls_back_to_main(
     def fake_urlopen(request, timeout=0):
         url = request.full_url
         calls.append(url)
-        if url.endswith("/refs/heads/main"):
+        if url.endswith("/refs/heads/main.tar.gz"):
             return io.BytesIO(payload)
         raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
 
@@ -243,8 +251,8 @@ def test_github_archive_falls_back_to_main(
         repo="https://github.com/egorpol/camat_v2.git",
     )
 
-    assert calls[0].endswith("/refs/tags/v9.9.9")
-    assert calls[-1].endswith("/refs/heads/main")
+    assert calls[0].endswith("/refs/tags/v9.9.9.tar.gz")
+    assert calls[-1].endswith("/refs/heads/main.tar.gz")
 
 
 def test_github_download_error_does_not_require_git(

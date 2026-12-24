@@ -16,11 +16,15 @@ Render and edit scores, link measures to facsimiles, combine page files,
 and run editorial checks. Import MusicXML, Humdrum, MuseScore, and other
 symbolic formats into MEI, from one score or a mixed corpus. MIDI notation
 conversion is experimental; converted scores still need inspection.
+Compare readings against the source with `camat-collate`, review proposed
+changes with `camat-review-page`, and publish finished scores with
+`camat-build-site`.
 
 [Editing music with the MEI data format](guides/edition-building.md) ·
 [MEI and XML introduction](guides/mei-introduction.md) ·
 [General MEI validation](guides/mei-validation.md) ·
-[Convert to MEI](guides/formats.md) · [Batch conversion](guides/batch-conversion.md)
+[Convert to MEI](guides/formats.md) · [Batch conversion](guides/batch-conversion.md) ·
+[CLI reference](cli.md)
 
 ### 2. Parse music into CAMAT representations
 

@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "camat-collate Phase 1 system visual collation result",
+  "description": "Structured JSON output for one system in Phase 1 measure-by-measure facsimile vs MEI visual collation.",
+  "type": "object",
+  "required": ["sys_index", "measures_checked", "clean_measures", "findings"],
+  "additionalProperties": false,
+  "properties": {
+    "sys_index": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based system index from manifest.json."
+    },
+    "measures_checked": {
+      "type": "array",
+      "items": {"type": ["integer", "string"]},
+      "description": "Every measure checked in this system (matching manifest measure numbers or labels)."
+    },
+    "clean_measures": {
+      "type": "array",
+      "items": {"type": ["integer", "string"]},
+      "description": "Measures in this system matching the source facsimile with no discrepancies."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "measure",
+          "staff",
+          "category",
+          "severity",
+          "xml_ids",
+          "print_reading",
+          "mei_reading",
+          "proposed_fix",
+          "confidence",
+          "zoomed_checked"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "measure": {"type": ["integer", "string"]},
+          "measure_end": {"type": ["integer", "string", "null"]},
+          "staff": {"type": "string", "minLength": 1},
+          "category": {
+            "type": "string",
+            "enum": [
+              "pitch",
+              "accidental",
+              "rhythm",
+              "rest",
+              "figured_bass",
+              "ornament",
+              "slur_tie",
+              "articulation",
+              "dynamic_text",
+              "clef_barline",
+              "voicing_beam",
+              "print_note"
+            ]
+          },
+          "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+          "xml_ids": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1}
+          },
+          "print_reading": {"type": "string", "minLength": 1},
+          "mei_reading": {"type": "string", "minLength": 1},
+          "proposed_fix": {"type": "string", "minLength": 1},
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "zoomed_checked": {"type": "boolean"}
+        }
+      }
+    },
+    "notes": {"type": "string"}
+  }
+}

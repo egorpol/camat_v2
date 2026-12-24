@@ -129,7 +129,18 @@ def site_config(root: Path, **changes) -> Path:
 
 
 @pytest.fixture
-def example(tmp_path: Path) -> Path:
+def example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    git_root = we._git_root
+
+    def example_git_root(path: Path) -> Path | None:
+        root = git_root(path)
+        # Honor repository markers created inside the example, independent of
+        # where pytest's temporary directories live.
+        if path.is_relative_to(tmp_path) and root in tmp_path.parents:
+            return None
+        return root
+
+    monkeypatch.setattr(we, "_git_root", example_git_root)
     chain(tmp_path)
     return tmp_path
 
@@ -624,3 +635,380 @@ if (!requested || !requested.includes("/full/500,/")) {
     )
     result = subprocess.run(["node", str(script)], capture_output=True, text=True, cwd=tmp_path)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_verovio_defaults_and_review_inheritance():
+    from camat import review_page as rp
+
+    assert we.VEROVIO_OPTIONS["spacingStaff"] == 14
+    assert we.VEROVIO_OPTIONS["spacingBraceGroup"] == 16
+    assert we.VEROVIO_OPTIONS["dynamDist"] == 1.5
+    assert "pageWidth" not in we.VEROVIO_OPTIONS
+    assert we.VEROVIO_OPTIONS["condense"] == "none"
+    assert rp.VEROVIO_OPTIONS["spacingStaff"] == 14
+    assert rp.VEROVIO_OPTIONS["spacingBraceGroup"] == 16
+    assert rp.VEROVIO_OPTIONS["dynamDist"] == 1.5
+    assert rp.VEROVIO_OPTIONS["breaks"] == "auto" and rp.VEROVIO_OPTIONS["scale"] == 50
+
+
+def test_viewer_css_polish_and_guide_note_position():
+    css = (TEMPLATE / "viewer.css").read_text(encoding="utf-8")
+    assert '.score svg.definition-scale { font-family: "Times New Roman", "Liberation Serif", "Nimbus Roman", Times, serif; }' in css
+    assert "white-space: nowrap;" in css and "text-overflow: ellipsis;" in css
+    assert "@media (max-width: 600px)" in css
+    assert "scrollbar-gutter: stable;" in css and "overflow-anchor: none;" in css
+    assert "max-width: 1600px;" in css and "minmax(0, 1.15fr) minmax(0, 1fr)" in css
+
+    guide = (REPO / "docs/guides/web-edition.md").read_text(encoding="utf-8")
+    assert "editorial notes (`<annot>`) appear below the score" in guide
+    assert "appear beside the score" not in guide
+
+
+def test_verovio_pin_and_checker_offline_and_mocked_online(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("check_verovio_pin", REPO / "scripts/check_verovio_pin.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+
+    status, problems = mod.check_offline()
+    assert problems == []
+    assert status.viewer_version and status.guide_version == status.viewer_version
+    assert mod.validate_sri_format(status.viewer_sri)
+
+    # Planted failure 1: corrupted SRI fails offline check.
+    bad_viewer = tmp_path / "viewer.js"
+    bad_guide = tmp_path / "web-edition.md"
+    shutil.copyfile(TEMPLATE / "viewer.js", bad_viewer)
+    shutil.copyfile(REPO / "docs/guides/web-edition.md", bad_guide)
+    bad_viewer.write_text(
+        bad_viewer.read_text(encoding="utf-8").replace(status.viewer_sri, "sha384-not-valid"),
+        encoding="utf-8",
+    )
+    _, bad_problems = mod.check_offline(bad_viewer, bad_guide)
+    assert any("VEROVIO_SRI" in p for p in bad_problems)
+
+    # Planted failure 2: doc/template version mismatch fails offline check.
+    shutil.copyfile(TEMPLATE / "viewer.js", bad_viewer)
+    bad_guide.write_text(
+        bad_guide.read_text(encoding="utf-8").replace(
+            f"Verovio {status.viewer_version} loads from jsDelivr",
+            "Verovio 0.0.0 loads from jsDelivr",
+        ),
+        encoding="utf-8",
+    )
+    _, mismatch_problems = mod.check_offline(bad_viewer, bad_guide)
+    assert any("version mismatch" in p for p in mismatch_problems)
+
+    # Planted failure 3: missing guide marker fails update_pin before writing viewer.js.
+    viewer_before = bad_viewer.read_text(encoding="utf-8")
+    bad_guide.write_text("No jsDelivr pin line here.\n", encoding="utf-8")
+    fake_bundle = b"/* verovio wasm stub */" * 100
+    expected_sri = mod.compute_sri(fake_bundle)
+
+    def mock_fetch(url: str) -> bytes:
+        if url == mod.NPM_LATEST_URL:
+            return json.dumps({"version": "6.5.0"}).encode("utf-8")
+        if "verovio@6.5.0" in url:
+            return fake_bundle
+        raise AssertionError(f"unexpected url: {url}")
+
+    with pytest.raises(ValueError, match="web-edition.md"):
+        mod.update_pin(None, viewer_path=bad_viewer, guide_path=bad_guide, fetcher=mock_fetch)
+    assert bad_viewer.read_text(encoding="utf-8") == viewer_before
+
+    # Mocked online verify + update roundtrip (including planted online SRI mismatch).
+    shutil.copyfile(REPO / "docs/guides/web-edition.md", bad_guide)
+    _, online_bad = mod.check_online(bad_viewer, bad_guide, fetcher=lambda _url: fake_bundle)
+    assert any("SRI mismatch" in p for p in online_bad)
+
+    release, changed = mod.update_pin(None, viewer_path=bad_viewer, guide_path=bad_guide, fetcher=mock_fetch)
+    assert release.version == "6.5.0" and release.sri == expected_sri
+    assert set(changed) == {bad_viewer, bad_guide}
+    updated_status, updated_problems = mod.check_online(
+        bad_viewer, bad_guide, strict_latest=True, fetcher=mock_fetch
+    )
+    assert updated_problems == []
+    assert updated_status.viewer_version == "6.5.0" and updated_status.guide_version == "6.5.0"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js required")
+def test_prepare_render_mei_condenses_only_mspace_and_renders_in_verovio(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    verovio = pytest.importorskip("verovio")
+    shutil.copyfile(TEMPLATE / "viewer.js", tmp_path / "viewer.mjs")
+
+    def xml_to_tree(xml_text: str) -> dict:
+        def convert(el: ET.Element) -> dict:
+            ns = el.tag[1:].split("}", 1)[0] if el.tag.startswith("{") else ""
+            local = el.tag.split("}", 1)[-1]
+            attrs = {}
+            for k, v in el.attrib.items():
+                if k.startswith("{http://www.w3.org/XML/1998/namespace}"):
+                    attrs["xml:" + k.split("}", 1)[1]] = v
+                else:
+                    attrs[k.split("}", 1)[-1]] = v
+            return {
+                "ns": ns,
+                "local": local,
+                "attrs": attrs,
+                "text": el.text or "",
+                "children": [convert(c) for c in el],
+            }
+
+        return convert(ET.fromstring(xml_text))
+
+    def make_mei(section_xml: str, scoredef_attr: str = "") -> str:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<mei xmlns="http://www.music-encoding.org/ns/mei" meiversion="5.1">\n'
+            "  <meiHead><fileDesc><titleStmt><title>T</title></titleStmt><pubStmt/></fileDesc></meiHead>\n"
+            "  <music><body><mdiv n=\"1\"><score>\n"
+            f'    <scoreDef meter.count="4" meter.unit="4"{scoredef_attr}><staffGrp>\n'
+            '      <staffDef n="1" lines="5" clef.shape="G" clef.line="2"/>\n'
+            '      <staffDef n="2" lines="5" clef.shape="G" clef.line="2"/>\n'
+            '      <staffDef n="3" lines="5" clef.shape="F" clef.line="4"/>\n'
+            "    </staffGrp></scoreDef>\n"
+            f"    <section>{section_xml}</section>\n"
+            "  </score></mdiv></body></music>\n"
+            "</mei>\n"
+        )
+
+    normal_mei = make_mei(
+        '<pb n="1"/><measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><rest dur="2"/><rest dur="2"/></layer></staff>'
+        "</measure>"
+    )
+    mixed_mei = make_mei(
+        '<pb n="1"/>'
+        '<measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure><sb/>"
+        '<measure xml:id="m2" n="2">'
+        '<staff n="1"><layer n="1"><note pname="d" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><rest dur="2"/><rest dur="2"/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure>"
+    )
+    ending_mei = make_mei(
+        '<pb n="1"/>'
+        '<measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure>"
+        '<ending n="1"><measure xml:id="m2" n="2">'
+        '<staff n="1"><layer n="1"><note pname="d" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><note pname="g" oct="3" dur="1"/></layer></staff>'
+        "</measure></ending>"
+    )
+    nested_section_mei = make_mei(
+        '<pb n="1"/>'
+        '<measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure>"
+        '<section><measure xml:id="m2" n="2">'
+        '<staff n="1"><layer n="1"><note pname="d" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><note pname="g" oct="3" dur="1"/></layer></staff>'
+        "</measure></section>"
+    )
+    wrapped_rests_mei = make_mei(
+        '<pb n="1"/>'
+        '<measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><tuplet num="3" numbase="2"><rest dur="2"/><rest dur="2"/><rest dur="2"/></tuplet></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure><sb/>"
+        '<measure xml:id="m2" n="2">'
+        '<staff n="1"><layer n="1"><note pname="d" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><beam><rest dur="8"/><rest dur="8"/></beam><rest dur="4"/><rest dur="2"/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure>"
+    )
+    all_mspace_sys_mei = make_mei(
+        '<pb n="1"/>'
+        '<measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mSpace/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure><sb/>"
+        '<measure xml:id="m2" n="2">'
+        '<staff n="1"><layer n="1"><mSpace/></layer></staff>'
+        '<staff n="2"><layer n="1"><mSpace/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure>"
+    )
+    opt_false_mei = make_mei(
+        '<pb n="1"/>'
+        '<measure xml:id="m1" n="1">'
+        '<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>'
+        '<staff n="2"><layer n="1"><mRest/></layer></staff>'
+        '<staff n="3"><layer n="1"><mSpace/></layer></staff>'
+        "</measure>",
+        scoredef_attr=' optimize="false"',
+    )
+
+    cases = {
+        "normal": {"xml": normal_mei, "tree": xml_to_tree(normal_mei), "opts": we.VEROVIO_OPTIONS},
+        "mixed": {"xml": mixed_mei, "tree": xml_to_tree(mixed_mei), "opts": we.VEROVIO_OPTIONS},
+        "ending": {"xml": ending_mei, "tree": xml_to_tree(ending_mei), "opts": we.VEROVIO_OPTIONS},
+        "nested_section": {"xml": nested_section_mei, "tree": xml_to_tree(nested_section_mei), "opts": we.VEROVIO_OPTIONS},
+        "wrapped_rests": {"xml": wrapped_rests_mei, "tree": xml_to_tree(wrapped_rests_mei), "opts": we.VEROVIO_OPTIONS},
+        "all_mspace_sys": {"xml": all_mspace_sys_mei, "tree": xml_to_tree(all_mspace_sys_mei), "opts": we.VEROVIO_OPTIONS},
+        "opt_false": {"xml": opt_false_mei, "tree": xml_to_tree(opt_false_mei), "opts": we.VEROVIO_OPTIONS},
+        "explicit_condense": {"xml": mixed_mei, "tree": xml_to_tree(mixed_mei), "opts": {**we.VEROVIO_OPTIONS, "condense": "auto"}},
+        "auto_breaks": {"xml": mixed_mei, "tree": xml_to_tree(mixed_mei), "opts": {**we.VEROVIO_OPTIONS, "breaks": "auto"}},
+    }
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+
+    runner = tmp_path / "run_prepare.mjs"
+    runner.write_text(
+        r"""
+import fs from "node:fs";
+import { prepareRenderMei } from "./viewer.mjs";
+
+class Elem {
+  constructor(ns, local, attrs = {}, text = "") {
+    this.namespaceURI = ns;
+    this.localName = local;
+    this.attrs = { ...attrs };
+    this.text = text;
+    this.children = [];
+    this.parentElement = null;
+  }
+  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  append(...nodes) {
+    for (const node of nodes) { node.parentElement = this; this.children.push(node); }
+  }
+  getElementsByTagName(name) {
+    const out = [];
+    const visit = (el) => {
+      for (const ch of el.children) {
+        if (ch.localName === name) out.push(ch);
+        visit(ch);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  cloneNode(deep) {
+    const copy = new Elem(this.namespaceURI, this.localName, this.attrs, this.text);
+    if (deep) for (const ch of this.children) copy.append(ch.cloneNode(true));
+    return copy;
+  }
+}
+
+class Doc {
+  constructor(root) { this.documentElement = root; }
+  getElementsByTagName(name) {
+    const out = this.documentElement.localName === name ? [this.documentElement] : [];
+    return out.concat(this.documentElement.getElementsByTagName(name));
+  }
+  createElementNS(ns, local) { return new Elem(ns, local); }
+  cloneNode(deep) { return new Doc(this.documentElement.cloneNode(deep)); }
+}
+
+function build(node) {
+  const el = new Elem(node.ns, node.local, node.attrs, node.text);
+  for (const ch of node.children) el.append(build(ch));
+  return el;
+}
+
+function serialize(el, isRoot = false) {
+  const attrs = [];
+  if (isRoot && el.namespaceURI) attrs.push(`xmlns="${el.namespaceURI}"`);
+  for (const [k, v] of Object.entries(el.attrs)) {
+    const esc = String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    attrs.push(`${k}="${esc}"`);
+  }
+  const open = attrs.length ? `<${el.localName} ${attrs.join(" ")}` : `<${el.localName}`;
+  if (!el.children.length && !el.text) return `${open}/>`;
+  return `${open}>${el.text}${el.children.map((c) => serialize(c, false)).join("")}</${el.localName}>`;
+}
+
+globalThis.XMLSerializer = class {
+  serializeToString(doc) { return '<?xml version="1.0" encoding="UTF-8"?>\n' + serialize(doc.documentElement, true); }
+};
+
+const cases = JSON.parse(fs.readFileSync("cases.json", "utf8"));
+const results = {};
+for (const [name, c] of Object.entries(cases)) {
+  const doc = new Doc(build(c.tree));
+  const before = new XMLSerializer().serializeToString(doc);
+  const res = prepareRenderMei(doc, c.xml, c.opts);
+  const after = new XMLSerializer().serializeToString(doc);
+  results[name] = {
+    condense: res.condense,
+    renderText: res.renderText,
+    sameInput: res.renderText === c.xml,
+    archivalUnmutated: before === after,
+  };
+}
+fs.writeFileSync("results.json", JSON.stringify(results));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(["node", str(runner)], capture_output=True, text=True, cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    results = read_json(tmp_path / "results.json")
+
+    for name, res in results.items():
+        assert res["archivalUnmutated"], f"{name}: prepareRenderMei mutated archival doc"
+
+    assert results["normal"]["condense"] is False and results["normal"]["sameInput"] is True
+    assert results["ending"]["condense"] is False and results["ending"]["sameInput"] is True
+    assert results["nested_section"]["condense"] is False and results["nested_section"]["sameInput"] is True
+    assert results["explicit_condense"]["condense"] is False and results["explicit_condense"]["sameInput"] is True
+    assert results["auto_breaks"]["condense"] is False and results["auto_breaks"]["sameInput"] is True
+
+    verovio.enableLog(verovio.LOG_OFF)
+    svg_ns = {"s": "http://www.w3.org/2000/svg"}
+
+    def rendered_staves(mei_text: str) -> list[int]:
+        tk = verovio.toolkit()
+        tk.setOptions({**we.VEROVIO_OPTIONS, "condense": "auto", "condenseFirstPage": True})
+        assert tk.loadData(mei_text)
+        svg = ET.fromstring(tk.renderToSVG(1))
+        return [
+            len(sys_el.findall("./s:g[@class='measure']", svg_ns)[0].findall("./s:g[@class='staff']", svg_ns))
+            for sys_el in svg.findall(".//s:g[@class='system']", svg_ns)
+        ]
+
+    # Mixed flat 3-staff score: staff 3 (<mSpace/>) hides, staff 2 (<mRest/> & <rest/>) stays pinned.
+    assert results["mixed"]["condense"] is True
+    assert rendered_staves(results["mixed"]["renderText"]) == [2, 2]
+
+    # Rests wrapped inside <tuplet> or <beam> must also be pinned and remain visible.
+    assert results["wrapped_rests"]["condense"] is True
+    assert rendered_staves(results["wrapped_rests"]["renderText"]) == [2, 2]
+
+    # All-mSpace second system must stay at 1 visible staff rather than collapsing to 0.
+    assert results["all_mspace_sys"]["condense"] is True
+    assert rendered_staves(results["all_mspace_sys"]["renderText"]) == [1, 1]
+
+    # Explicit scoreDef optimize="false" is overridden only in the cloned render DOM.
+    assert results["opt_false"]["condense"] is True
+    assert rendered_staves(results["opt_false"]["renderText"]) == [2]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js required")
+def test_viewer_status_tooltip_and_raf_resize_wiring():
+    js = (TEMPLATE / "viewer.js").read_text(encoding="utf-8")
+    assert "out.title = id ? `${text} · ${id}` : text;" in js
+    assert "$('status').title = $('status').textContent;" in js
+    assert "cancelAnimationFrame(resizeFrame);" in js
+    assert "resizeFrame = requestAnimationFrame(() => renderFacsimile());" in js
+

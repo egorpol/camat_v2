@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -105,6 +106,63 @@ def _assert_expansion_error(result: subprocess.CompletedProcess[str]) -> None:
     assert "<expansion>" in result.stdout
 
 
+@functools.lru_cache(maxsize=1)
+def _fixture_crashes_verovio() -> bool:
+    """Return True when the installed Verovio crashes natively on FIXTURE.
+
+    Upstream ``rism-digital/verovio#4533`` was fixed in Verovio 6.5.0. On older
+    builds the fixture triggers a real native crash; on fixed builds CAMAT's
+    probe passes so timing calls succeed, and the guard's crash handling is
+    exercised via a simulated native crash in ``guard.subprocess.run``.
+    """
+    from camat.verovio_guard import _probe_verovio_timing
+
+    probe = _probe_verovio_timing(FIXTURE.read_text(encoding="utf-8"), options={})
+    if probe["crashed"]:
+        return True
+    assert probe["ok"], f"Unexpected non-crash probe failure on FIXTURE: {probe!r}"
+    return False
+
+
+def _simulated_crash_helper_preamble() -> str:
+    """Define ``_install_simulated_crash()`` in a child script."""
+    return textwrap.dedent(
+        """\
+        def _install_simulated_crash():
+            import json as _sim_json
+            import signal as _sim_signal
+            from types import SimpleNamespace as _SimNS
+            import camat.verovio_guard as _sim_guard
+            import camat.verovio_render as _sim_render
+
+            _sim_render._VRV_TIMING_SAFE_CACHE.clear()
+            _sim_real_run = _sim_guard.subprocess.run
+
+            def _sim_run(cmd, *args, **kwargs):
+                if (
+                    isinstance(cmd, (list, tuple))
+                    and len(cmd) >= 7
+                    and "renderToTimemap" in str(cmd[4])
+                ):
+                    _mei_text = Path(cmd[5]).read_text(encoding="utf-8")
+                    _opts = _sim_json.loads(Path(cmd[6]).read_text(encoding="utf-8"))
+                    if (
+                        not _opts.get("expandNever")
+                        and 'right="rptend"' in _mei_text
+                        and 'left="rptstart"' not in _mei_text
+                    ):
+                        return _SimNS(
+                            returncode=-int(_sim_signal.SIGSEGV),
+                            stdout="",
+                            stderr="simulated verovio#4533 crash",
+                        )
+                return _sim_real_run(cmd, *args, **kwargs)
+
+            _sim_guard.subprocess.run = _sim_run
+        """
+    )
+
+
 @pytest.mark.parametrize(
     "loader",
     [
@@ -117,40 +175,60 @@ def _assert_expansion_error(result: subprocess.CompletedProcess[str]) -> None:
 @pytest.mark.parametrize("timing_call", ["timemap", "elements_at_time"])
 def test_crash_file_timing_raises_expansion_error(loader: str, timing_call: str) -> None:
     fixture = str(FIXTURE.resolve())
-    script = _assert_camat_from_repo_preamble() + textwrap.dedent(
-        f"""\
-        from camat.verovio_render import (
-            get_toolkit,
-            vrv_find_elements_at_time,
-            vrv_load_data,
-            vrv_load_from_file,
-            vrv_set_mei,
-            vrv_timemap,
-        )
-        text = Path({fixture!r}).read_text(encoding="utf-8")
-        loader = {loader!r}
-        if loader == "vrv_load_data":
-            vrv_load_data(text, input_from="mei")
-        elif loader == "vrv_load_from_file":
-            vrv_load_from_file({fixture!r})
-        elif loader == "vrv_set_mei":
-            vrv_set_mei(text)
-        elif loader == "get_toolkit_loadData":
-            tk = get_toolkit()
-            tk.setOptions({{"inputFrom": "mei"}})
-            tk.loadData(text)
-        else:
-            raise AssertionError(loader)
-        try:
-            if {timing_call!r} == "timemap":
-                vrv_timemap()
+    crashes_natively = _fixture_crashes_verovio()
+    script = (
+        _assert_camat_from_repo_preamble()
+        + _simulated_crash_helper_preamble()
+        + textwrap.dedent(
+            f"""\
+            from camat.verovio_render import (
+                get_toolkit,
+                vrv_find_elements_at_time,
+                vrv_load_data,
+                vrv_load_from_file,
+                vrv_set_mei,
+                vrv_timemap,
+            )
+            text = Path({fixture!r}).read_text(encoding="utf-8")
+            loader = {loader!r}
+            timing_call = {timing_call!r}
+
+            def _load():
+                if loader == "vrv_load_data":
+                    vrv_load_data(text, input_from="mei")
+                elif loader == "vrv_load_from_file":
+                    vrv_load_from_file({fixture!r})
+                elif loader == "vrv_set_mei":
+                    vrv_set_mei(text)
+                elif loader == "get_toolkit_loadData":
+                    tk = get_toolkit()
+                    tk.setOptions({{"inputFrom": "mei"}})
+                    tk.loadData(text)
+                else:
+                    raise AssertionError(loader)
+
+            def _call_timing():
+                if timing_call == "timemap":
+                    return vrv_timemap()
+                return vrv_find_elements_at_time(0)
+
+            if not {crashes_natively!r}:
+                _load()
+                res = _call_timing()
+                assert res is not None
+                if timing_call == "timemap":
+                    assert len(res) > 0
+                _install_simulated_crash()
+
+            _load()
+            try:
+                _call_timing()
+            except RuntimeError as exc:
+                print("RuntimeError:" + str(exc))
             else:
-                vrv_find_elements_at_time(0)
-        except RuntimeError as exc:
-            print("RuntimeError:" + str(exc))
-        else:
-            raise SystemExit("expected RuntimeError")
-        """
+                raise SystemExit("expected RuntimeError")
+            """
+        )
     )
     _assert_expansion_error(_run_child(script))
 
@@ -195,30 +273,41 @@ def test_proper_repeat_returns_expanded_timemap(loader: str, tmp_path: Path) -> 
 def test_crash_clean_crash_sequence_not_stale() -> None:
     fixture = str(FIXTURE.resolve())
     clean = str((Path(__file__).parent / "fixtures" / "basic.mei").resolve())
-    script = _assert_camat_from_repo_preamble() + textwrap.dedent(
-        f"""\
-        from camat.verovio_render import vrv_load_from_file, vrv_timemap
-        results = []
-        for path, expect_error in [
-            ({fixture!r}, True),
-            ({clean!r}, False),
-            ({fixture!r}, True),
-        ]:
-            vrv_load_from_file(path)
-            try:
-                tm = vrv_timemap()
-            except RuntimeError as exc:
-                assert "<expansion>" in str(exc)
-                results.append("error")
-            else:
-                assert tm is not None
-                results.append("timing")
-            if expect_error:
-                assert results[-1] == "error"
-            else:
-                assert results[-1] == "timing"
-        print(",".join(results))
-        """
+    crashes_natively = _fixture_crashes_verovio()
+    script = (
+        _assert_camat_from_repo_preamble()
+        + _simulated_crash_helper_preamble()
+        + textwrap.dedent(
+            f"""\
+            from camat.verovio_render import vrv_load_from_file, vrv_timemap
+            if not {crashes_natively!r}:
+                for path in ({fixture!r}, {clean!r}, {fixture!r}):
+                    vrv_load_from_file(path)
+                    tm = vrv_timemap()
+                    assert tm is not None and len(tm) > 0
+                _install_simulated_crash()
+            results = []
+            for path, expect_error in [
+                ({fixture!r}, True),
+                ({clean!r}, False),
+                ({fixture!r}, True),
+            ]:
+                vrv_load_from_file(path)
+                try:
+                    tm = vrv_timemap()
+                except RuntimeError as exc:
+                    assert "<expansion>" in str(exc)
+                    results.append("error")
+                else:
+                    assert tm is not None
+                    results.append("timing")
+                if expect_error:
+                    assert results[-1] == "error"
+                else:
+                    assert results[-1] == "timing"
+            print(",".join(results))
+            """
+        )
     )
     result = _run_child(script)
     assert result.returncode == 0, result.stderr or result.stdout
@@ -244,24 +333,41 @@ def test_explicit_expand_never_allows_crash_file_timing() -> None:
 
 def test_expand_never_then_false_raises_not_segfault() -> None:
     fixture = str(FIXTURE.resolve())
-    script = _assert_camat_from_repo_preamble() + textwrap.dedent(
-        f"""\
-        from camat.verovio_render import (
-            get_toolkit,
-            vrv_load_from_file,
-            vrv_set_options,
-            vrv_timemap,
+    crashes_natively = _fixture_crashes_verovio()
+    script = (
+        _assert_camat_from_repo_preamble()
+        + _simulated_crash_helper_preamble()
+        + textwrap.dedent(
+            f"""\
+            from camat.verovio_render import (
+                get_toolkit,
+                vrv_load_from_file,
+                vrv_set_options,
+                vrv_timemap,
+            )
+            if not {crashes_natively!r}:
+                vrv_set_options(expandNever=True)
+                vrv_load_from_file({fixture!r})
+                tm_never = vrv_timemap()
+                assert tm_never is not None and len(tm_never) > 0
+                get_toolkit().setOptions({{"expandNever": False}})
+                tm_expanded = vrv_timemap()
+                assert tm_expanded is not None and len(tm_expanded) > 0
+                _install_simulated_crash()
+            vrv_set_options(expandNever=True)
+            vrv_load_from_file({fixture!r})
+            if not {crashes_natively!r}:
+                tm_cached = vrv_timemap()
+                assert tm_cached is not None and len(tm_cached) > 0
+            get_toolkit().setOptions({{"expandNever": False}})
+            try:
+                vrv_timemap()
+            except RuntimeError as exc:
+                print("RuntimeError:" + str(exc))
+            else:
+                raise SystemExit("expected RuntimeError")
+            """
         )
-        vrv_set_options(expandNever=True)
-        vrv_load_from_file({fixture!r})
-        get_toolkit().setOptions({{"expandNever": False}})
-        try:
-            vrv_timemap()
-        except RuntimeError as exc:
-            print("RuntimeError:" + str(exc))
-        else:
-            raise SystemExit("expected RuntimeError")
-        """
     )
     _assert_expansion_error(_run_child(script))
 
@@ -835,85 +941,97 @@ def test_sigterm_is_generic_uncached_then_crash_codes_blame_expansion() -> None:
 
 def test_expand_never_does_not_leak_after_parse_or_viewer() -> None:
     fixture = str(FIXTURE.resolve())
-    script = _assert_camat_from_repo_preamble() + textwrap.dedent(
-        f"""\
-        import json
-        import tempfile
-        from pathlib import Path
-        # Backend first so verovio.toolkit() is the shared singleton.
-        import camat.verovio_backend as vb
-        import camat.verovio_render as vr
-        import camat.facsimile_viewer as fv
+    crashes_natively = _fixture_crashes_verovio()
+    script = (
+        _assert_camat_from_repo_preamble()
+        + _simulated_crash_helper_preamble()
+        + textwrap.dedent(
+            f"""\
+            import json
+            import tempfile
+            from pathlib import Path
+            # Backend first so verovio.toolkit() is the shared singleton.
+            import camat.verovio_backend as vb
+            import camat.verovio_render as vr
+            import camat.facsimile_viewer as fv
 
-        repeat = {PROPER_REPEAT_MEI!r}
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "repeat.mei"
-            path.write_text(repeat, encoding="utf-8")
-            crash = Path({fixture!r})
+            repeat = {PROPER_REPEAT_MEI!r}
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "repeat.mei"
+                path.write_text(repeat, encoding="utf-8")
+                crash = Path({fixture!r})
 
-            def note_ons():
-                vr.vrv_load_data(repeat, input_from="mei")
-                tm = vr.vrv_timemap()
-                return sum(len(row.get("on", [])) for row in tm)
+                def note_ons():
+                    vr.vrv_load_data(repeat, input_from="mei")
+                    tm = vr.vrv_timemap()
+                    return sum(len(row.get("on", [])) for row in tm)
 
-            tk = __import__("verovio").toolkit()
-            tk.setOptions({{"expandNever": False}})
+                tk = __import__("verovio").toolkit()
+                tk.setOptions({{"expandNever": False}})
 
-            vb.parse_files_verovio([str(path)], show_progress=False)
-            assert note_ons() == 3, note_ons()
-            assert tk.getOptions()["expandNever"] is False
+                vb.parse_files_verovio([str(path)], show_progress=False)
+                assert note_ons() == 3, note_ons()
+                assert tk.getOptions()["expandNever"] is False
 
-            fv.render_verovio_pages(
-                path, initial_page=1, options={{"breaks": "auto"}}, annotations=[]
-            )
-            assert note_ons() == 3, note_ons()
-            assert tk.getOptions()["expandNever"] is False
-
-            # Exception inside the viewer still restores.
-            try:
                 fv.render_verovio_pages(
-                    path, initial_page=99999, options={{"breaks": "auto"}}, annotations=[]
+                    path, initial_page=1, options={{"breaks": "auto"}}, annotations=[]
                 )
-            except ValueError:
-                pass
-            assert tk.getOptions()["expandNever"] is False
+                assert note_ons() == 3, note_ons()
+                assert tk.getOptions()["expandNever"] is False
 
-            # Exception inside the row builder still restores.
-            original = vb._verovio_common_mei_dataframes_on_toolkit
-
-            def boom(*_a, **_k):
-                raise RuntimeError("boom inside row builder")
-
-            vb._verovio_common_mei_dataframes_on_toolkit = boom
-            try:
+                # Exception inside the viewer still restores.
                 try:
-                    vb.parse_files_verovio([str(path)], show_progress=False)
+                    fv.render_verovio_pages(
+                        path, initial_page=99999, options={{"breaks": "auto"}}, annotations=[]
+                    )
+                except ValueError:
+                    pass
+                assert tk.getOptions()["expandNever"] is False
+
+                # Exception inside the row builder still restores.
+                original = vb._verovio_common_mei_dataframes_on_toolkit
+
+                def boom(*_a, **_k):
+                    raise RuntimeError("boom inside row builder")
+
+                vb._verovio_common_mei_dataframes_on_toolkit = boom
+                try:
+                    try:
+                        vb.parse_files_verovio([str(path)], show_progress=False)
+                    except RuntimeError as exc:
+                        assert "boom inside row builder" in str(exc)
+                finally:
+                    vb._verovio_common_mei_dataframes_on_toolkit = original
+                assert tk.getOptions()["expandNever"] is False
+
+                # Prior True is preserved.
+                tk.setOptions({{"expandNever": True}})
+                fv.render_verovio_pages(
+                    path, initial_page=1, options={{"breaks": "auto"}}, annotations=[]
+                )
+                assert tk.getOptions()["expandNever"] is True
+                vb.parse_files_verovio([str(path)], show_progress=False)
+                assert tk.getOptions()["expandNever"] is True
+
+                # Crash file still probes with expandNever=False after parse/viewer.
+                tk.setOptions({{"expandNever": False}})
+                if not {crashes_natively!r}:
+                    vb.parse_files_verovio([str(crash)], show_progress=False)
+                    vr.vrv_load_from_file(str(crash))
+                    tm = vr.vrv_timemap()
+                    assert tm is not None and len(tm) > 0
+                    assert tk.getOptions()["expandNever"] is False
+                    _install_simulated_crash()
+                vb.parse_files_verovio([str(crash)], show_progress=False)
+                vr.vrv_load_from_file(str(crash))
+                try:
+                    vr.vrv_timemap()
+                    raise SystemExit("expected expansion error")
                 except RuntimeError as exc:
-                    assert "boom inside row builder" in str(exc)
-            finally:
-                vb._verovio_common_mei_dataframes_on_toolkit = original
-            assert tk.getOptions()["expandNever"] is False
-
-            # Prior True is preserved.
-            tk.setOptions({{"expandNever": True}})
-            fv.render_verovio_pages(
-                path, initial_page=1, options={{"breaks": "auto"}}, annotations=[]
-            )
-            assert tk.getOptions()["expandNever"] is True
-            vb.parse_files_verovio([str(path)], show_progress=False)
-            assert tk.getOptions()["expandNever"] is True
-
-            # Crash file still raises after a parse/viewer used expandNever.
-            tk.setOptions({{"expandNever": False}})
-            vb.parse_files_verovio([str(crash)], show_progress=False)
-            vr.vrv_load_from_file(str(crash))
-            try:
-                vr.vrv_timemap()
-                raise SystemExit("expected expansion error")
-            except RuntimeError as exc:
-                assert "<expansion>" in str(exc)
-        print("ok")
-        """
+                    assert "<expansion>" in str(exc)
+            print("ok")
+            """
+        )
     )
     result = _run_child(script)
     assert result.returncode == 0, result.stderr or result.stdout
@@ -968,60 +1086,52 @@ def test_timing_probe_failed_load_is_not_ok_or_crashed() -> None:
 
 def test_prepared_timing_rebuilds_without_reload_after_parse_or_viewer() -> None:
     fixture = str(FIXTURE.resolve())
-    script = _assert_camat_from_repo_preamble() + textwrap.dedent(
-        f"""\
-        import tempfile
-        from pathlib import Path
-        import camat.verovio_backend as vb
-        import camat.verovio_render as vr
-        import camat.facsimile_viewer as fv
+    crashes_natively = _fixture_crashes_verovio()
+    script = (
+        _assert_camat_from_repo_preamble()
+        + _simulated_crash_helper_preamble()
+        + textwrap.dedent(
+            f"""\
+            import tempfile
+            from pathlib import Path
+            import camat.verovio_backend as vb
+            import camat.verovio_render as vr
+            import camat.facsimile_viewer as fv
 
-        repeat = {PROPER_REPEAT_MEI!r}
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "repeat.mei"
-            path.write_text(repeat, encoding="utf-8")
-            crash = Path({fixture!r})
-            ann = [{{
-                "id": "a",
-                "anchor_mode": "tstamp",
-                "measure_id": "m1",
-                "tstamp": 1.0,
-                "staff": [],
-                "layer": [],
-                "target_ids": [],
-            }}]
+            repeat = {PROPER_REPEAT_MEI!r}
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "repeat.mei"
+                path.write_text(repeat, encoding="utf-8")
+                crash = Path({fixture!r})
+                ann = [{{
+                    "id": "a",
+                    "anchor_mode": "tstamp",
+                    "measure_id": "m1",
+                    "tstamp": 1.0,
+                    "staff": [],
+                    "layer": [],
+                    "target_ids": [],
+                }}]
 
-            def note_ons_no_reload():
-                tm = vr.vrv_timemap()
-                return sum(len(row.get("on", [])) for row in tm)
+                def note_ons_no_reload():
+                    tm = vr.vrv_timemap()
+                    return sum(len(row.get("on", [])) for row in tm)
 
-            tk = __import__("verovio").toolkit()
-            tk.setOptions({{"expandNever": False}})
+                tk = __import__("verovio").toolkit()
+                tk.setOptions({{"expandNever": False}})
 
-            vb.parse_files_verovio([str(path)], show_progress=False)
-            assert note_ons_no_reload() == 3, note_ons_no_reload()
+                vb.parse_files_verovio([str(path)], show_progress=False)
+                assert note_ons_no_reload() == 3, note_ons_no_reload()
 
-            fv.render_verovio_pages(
-                path,
-                initial_page=1,
-                options={{"breaks": "auto"}},
-                annotations=ann,
-            )
-            assert note_ons_no_reload() == 3, note_ons_no_reload()
+                fv.render_verovio_pages(
+                    path,
+                    initial_page=1,
+                    options={{"breaks": "auto"}},
+                    annotations=ann,
+                )
+                assert note_ons_no_reload() == 3, note_ons_no_reload()
 
-            vb.parse_files_verovio([str(crash)], show_progress=False)
-            try:
-                vr.vrv_timemap()
-                raise SystemExit("expected expansion error after parse")
-            except RuntimeError as exc:
-                assert "<expansion>" in str(exc)
-
-            fv.render_verovio_pages(
-                crash,
-                initial_page=1,
-                options={{"breaks": "auto"}},
-                mei_text=crash.read_text(encoding="utf-8"),
-                annotations=[{{
+                viewer_ann = [{{
                     "id": "a",
                     "anchor_mode": "tstamp",
                     "measure_id": None,
@@ -1029,15 +1139,44 @@ def test_prepared_timing_rebuilds_without_reload_after_parse_or_viewer() -> None
                     "staff": [],
                     "layer": [],
                     "target_ids": [],
-                }}],
-            )
-            try:
-                vr.vrv_timemap()
-                raise SystemExit("expected expansion error after viewer")
-            except RuntimeError as exc:
-                assert "<expansion>" in str(exc)
-        print("ok")
-        """
+                }}]
+                if not {crashes_natively!r}:
+                    vb.parse_files_verovio([str(crash)], show_progress=False)
+                    tm_after_parse = vr.vrv_timemap()
+                    assert tm_after_parse is not None and len(tm_after_parse) > 0
+                    fv.render_verovio_pages(
+                        crash,
+                        initial_page=1,
+                        options={{"breaks": "auto"}},
+                        mei_text=crash.read_text(encoding="utf-8"),
+                        annotations=viewer_ann,
+                    )
+                    tm_after_viewer = vr.vrv_timemap()
+                    assert tm_after_viewer is not None and len(tm_after_viewer) > 0
+                    _install_simulated_crash()
+
+                vb.parse_files_verovio([str(crash)], show_progress=False)
+                try:
+                    vr.vrv_timemap()
+                    raise SystemExit("expected expansion error after parse")
+                except RuntimeError as exc:
+                    assert "<expansion>" in str(exc)
+
+                fv.render_verovio_pages(
+                    crash,
+                    initial_page=1,
+                    options={{"breaks": "auto"}},
+                    mei_text=crash.read_text(encoding="utf-8"),
+                    annotations=viewer_ann,
+                )
+                try:
+                    vr.vrv_timemap()
+                    raise SystemExit("expected expansion error after viewer")
+                except RuntimeError as exc:
+                    assert "<expansion>" in str(exc)
+            print("ok")
+            """
+        )
     )
     result = _run_child(script)
     assert result.returncode == 0, result.stderr or result.stdout
