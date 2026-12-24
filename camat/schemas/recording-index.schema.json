@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CAMAT recording index",
+  "description": "Catalog of bar-synchronized recordings for a CAMAT web edition, version 1. Validate file and unit correspondence separately.",
+  "type": "object",
+  "required": ["schemaVersion", "recordings"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"type": "string", "description": "URL or path of this schema, for editors."},
+    "schemaVersion": {"const": 1},
+    "license": {"type": "string", "pattern": "\\S", "description": "SPDX identifier or license notice for the timing data."},
+    "attribution": {"type": "string", "pattern": "\\S", "description": "Credit for the timing data."},
+    "recordings": {"type": "array", "items": {"$ref": "#/definitions/recordingEntry"}}
+  },
+  "definitions": {
+    "unitId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$", "not": {"pattern": "\\n"}},
+    "recordingEntry": {
+      "type": "object",
+      "required": ["id", "label", "file", "units"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Catalog ID. The built-in MIDI source reserves midi.",
+          "allOf": [{"$ref": "#/definitions/unitId"}],
+          "not": {"const": "midi"}
+        },
+        "label": {"type": "string", "pattern": "\\S", "description": "Name shown in the recording menu."},
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*\\.json$",
+          "not": {"pattern": "\\n"},
+          "description": "Path of the recording manifest relative to the index's directory."
+        },
+        "units": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/definitions/unitId"},
+          "description": "Edition work IDs covered by the recording, for filtering before fetching its manifest."
+        },
+        "license": {"type": "string", "pattern": "\\S", "description": "Override of the catalog's timing-data license."},
+        "attribution": {"type": "string", "pattern": "\\S", "description": "Credit for this entry's timing data."}
+      }
+    }
+  }
+}

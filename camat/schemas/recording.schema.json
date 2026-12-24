@@ -1,0 +1,259 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CAMAT recording manifest",
+  "description": "Bar alignment and playback sources for a recording in a CAMAT web edition, version 1. Validate timing relationships and MEI correspondence separately.",
+  "type": "object",
+  "required": ["schemaVersion", "recording", "units"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {"type": "string", "description": "URL or path of this schema, for editors."},
+    "schemaVersion": {"const": 1},
+    "license": {"type": "string", "pattern": "\\S", "description": "SPDX identifier or license notice for the timing data."},
+    "attribution": {"type": "string", "pattern": "\\S", "description": "Credit for the timing data."},
+    "recording": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {"required": ["performer"]},
+        {"required": ["ensemble"]},
+        {"required": ["conductor"]},
+        {"required": ["label"]}
+      ],
+      "properties": {
+        "performer": {"type": "string", "pattern": "\\S"},
+        "ensemble": {"type": "string", "pattern": "\\S"},
+        "conductor": {"type": "string", "pattern": "\\S"},
+        "year": {
+          "oneOf": [
+            {"type": "integer", "minimum": 1850, "maximum": 2100},
+            {"type": "string", "pattern": "^[0-9]{4}(?:[–-][0-9]{4})?$", "not": {"pattern": "\\n"}}
+          ]
+        },
+        "label": {"type": "string", "pattern": "\\S"},
+        "catalogNumber": {"type": "string", "pattern": "\\S"},
+        "url": {
+          "allOf": [{"$ref": "#/definitions/httpUrl"}],
+          "description": "Discography or release information link."
+        },
+        "notes": {"type": "string"}
+      }
+    },
+    "reference": {
+      "type": "object",
+      "required": ["sha256"],
+      "additionalProperties": false,
+      "description": "Provenance of a shared local reference audio file.",
+      "properties": {
+        "sha256": {"$ref": "#/definitions/sha256"},
+        "decoder": {"type": "string", "pattern": "\\S"},
+        "note": {"type": "string"},
+        "units": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/definitions/unitId"},
+          "additionalProperties": {"$ref": "#/definitions/nonNegativeSpan"},
+          "description": "Slices of the shared reference, in seconds from the start of the file, keyed by edition work ID."
+        }
+      }
+    },
+    "units": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/unitId"},
+      "additionalProperties": {"$ref": "#/definitions/unitAlignment"},
+      "description": "Alignments keyed by edition work ID."
+    }
+  },
+  "definitions": {
+    "unitId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$", "not": {"pattern": "\\n"}},
+    "meiId": {"type": "string", "pattern": "^\\S+$", "not": {"pattern": "\\n"}, "description": "Base MEI xml:id without a Verovio repeat suffix."},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "httpUrl": {"type": "string", "pattern": "^https?://\\S+$", "not": {"pattern": "\\n"}},
+    "nonNegativeSpan": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"type": "number", "minimum": 0},
+      "description": "Start and end in seconds."
+    },
+    "unitAlignment": {
+      "type": "object",
+      "required": ["anchors", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "reference": {
+          "type": "object",
+          "required": ["sha256"],
+          "additionalProperties": false,
+          "description": "Provenance of a local reference audio file for this unit.",
+          "properties": {
+            "sha256": {"$ref": "#/definitions/sha256"},
+            "span": {
+              "allOf": [{"$ref": "#/definitions/nonNegativeSpan"}],
+              "description": "Slice in seconds from the start of this file. Omit to use the whole file."
+            },
+            "decoder": {"type": "string", "pattern": "\\S"},
+            "note": {"type": "string"}
+          }
+        },
+        "anchors": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/anchor"}},
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/definitions/source"},
+          "description": "Priority-ordered alternatives, each using a single media file or video."
+        },
+        "onsets": {
+          "type": "array",
+          "items": {"$ref": "#/definitions/onset"},
+          "description": "Reserved for event-level synchronization. Bar-sync viewers ignore these entries."
+        }
+      }
+    },
+    "anchor": {
+      "type": "object",
+      "required": ["measure", "pass", "t"],
+      "additionalProperties": false,
+      "properties": {
+        "measure": {"$ref": "#/definitions/meiId"},
+        "pass": {"type": "integer", "minimum": 1, "description": "Repeat pass. Verovio uses the bare ID for 1 and appends -rendN for pass N (N >= 2)."},
+        "t": {"type": "number", "description": "Seconds from the reference slice start. An extrapolated opening rest may give a negative value."},
+        "how": {"enum": ["dtw", "tapped", "corrected", "interpolated"]}
+      }
+    },
+    "source": {
+      "oneOf": [{"$ref": "#/definitions/youtubeSource"}, {"$ref": "#/definitions/audioSource"}]
+    },
+    "youtubeSource": {
+      "type": "object",
+      "required": ["type", "id", "offset", "rate"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "youtube"},
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{11}$", "maxLength": 11, "description": "Bare YouTube video ID."},
+        "offset": {"type": "number", "description": "Signed offset in seconds. Absolute media time is offset + rate * t."},
+        "rate": {"type": "number", "exclusiveMinimum": 0},
+        "mediaSpan": {
+          "allOf": [{"$ref": "#/definitions/nonNegativeSpan"}],
+          "description": "Playback bounds in absolute media seconds."
+        },
+        "label": {"type": "string", "pattern": "\\S"},
+        "fit": {"$ref": "#/definitions/fit"}
+      }
+    },
+    "audioSource": {
+      "type": "object",
+      "required": ["type", "offset", "rate"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["url"]}, {"required": ["file"]}],
+      "properties": {
+        "type": {"const": "audio"},
+        "url": {"$ref": "#/definitions/httpUrl"},
+        "file": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*$",
+          "not": {"pattern": "\\n"},
+          "description": "Audio path relative to the recording manifest's directory."
+        },
+        "offset": {"type": "number", "description": "Signed offset in seconds. Absolute media time is offset + rate * t."},
+        "rate": {"type": "number", "exclusiveMinimum": 0},
+        "mediaSpan": {
+          "allOf": [{"$ref": "#/definitions/nonNegativeSpan"}],
+          "description": "Playback bounds in absolute media seconds."
+        },
+        "label": {"type": "string", "pattern": "\\S"},
+        "fit": {"$ref": "#/definitions/fit"}
+      }
+    },
+    "onset": {
+      "type": "object",
+      "required": ["id", "pass", "t"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {"$ref": "#/definitions/meiId"},
+        "pass": {"type": "integer", "minimum": 1},
+        "t": {"type": "number", "description": "Seconds from the reference slice start. Chord events may share a time."},
+        "measure": {"$ref": "#/definitions/meiId"},
+        "how": {"enum": ["dtw", "cqt", "tapped", "corrected", "interpolated"]}
+      }
+    },
+    "fit": {
+      "type": "object",
+      "required": ["method"],
+      "additionalProperties": true,
+      "properties": {
+        "method": {"type": "string", "pattern": "\\S"},
+        "n": {"type": "integer", "minimum": 1},
+        "maxResidual": {"type": "number", "minimum": 0},
+        "rmsResidual": {"type": "number", "minimum": 0},
+        "residuals": {"type": "array", "items": {"type": "number"}},
+        "checkpoints": {"type": "array", "items": {"$ref": "#/definitions/fitCheckpoint"}},
+        "taps": {"type": "array", "items": {"$ref": "#/definitions/fitTap"}},
+        "activeWindows": {"type": "integer", "minimum": 1},
+        "inlierRatio": {"type": "number", "minimum": 0, "maximum": 1},
+        "meanCorrelation": {"type": "number"},
+        "coarseScore": {"type": "number"},
+        "medianPsr": {"type": "number", "minimum": 0},
+        "rateStdErr": {"type": "number", "minimum": 0},
+        "fixedRate1Offset": {"type": "number"},
+        "fixedRate1RmsResidual": {"type": "number", "minimum": 0}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["method"], "properties": {"method": {"const": "checkpoints"}}},
+          "then": {
+            "required": ["n", "maxResidual", "rmsResidual", "residuals", "checkpoints"],
+            "properties": {
+              "n": {"minimum": 2},
+              "checkpoints": {"minItems": 2},
+              "residuals": {"minItems": 2}
+            }
+          }
+        },
+        {
+          "if": {"required": ["method"], "properties": {"method": {"const": "taps"}}},
+          "then": {
+            "required": ["n", "maxResidual", "taps"],
+            "properties": {"n": {"minimum": 2}, "taps": {"minItems": 2}}
+          }
+        },
+        {
+          "if": {"required": ["method"], "properties": {"method": {"const": "audio-xcorr"}}},
+          "then": {
+            "required": [
+              "n", "activeWindows", "inlierRatio", "rmsResidual", "maxResidual", "meanCorrelation",
+              "coarseScore", "medianPsr", "rateStdErr", "fixedRate1Offset", "fixedRate1RmsResidual"
+            ],
+            "properties": {"n": {"minimum": 2}}
+          }
+        },
+        {
+          "if": {"required": ["method"], "properties": {"method": {"const": "manual-nudge"}}},
+          "then": {"description": "No extra fields are required. Optional diagnostics follow the base property types."}
+        }
+      ]
+    },
+    "fitCheckpoint": {
+      "type": "object",
+      "required": ["measure", "pass", "offset", "rate", "mediaTime"],
+      "additionalProperties": false,
+      "properties": {
+        "measure": {"$ref": "#/definitions/meiId"},
+        "pass": {"type": "integer", "minimum": 1},
+        "offset": {"type": "number"},
+        "rate": {"type": "number", "exclusiveMinimum": 0},
+        "mediaTime": {"type": "number"}
+      }
+    },
+    "fitTap": {
+      "type": "object",
+      "required": ["measure", "pass", "mediaTime"],
+      "additionalProperties": false,
+      "properties": {
+        "measure": {"$ref": "#/definitions/meiId"},
+        "pass": {"type": "integer", "minimum": 1},
+        "mediaTime": {"type": "number"}
+      }
+    }
+  }
+}

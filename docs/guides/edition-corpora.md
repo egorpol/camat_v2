@@ -117,10 +117,10 @@ assembly into work-level editions.
 
 | DdT 1 volume | Composer and title | Staging repository | BSB facsimile |
 | --- | --- | --- | --- |
-| 2 | Hans Leo Hassler, *Cantiones sacrae* | [`analyse-hfm-weimar/DdT_1_vol_2`](https://github.com/analyse-hfm-weimar/DdT_1_vol_2) | [`bsb00023111`](https://www.digitale-sammlungen.de/en/view/bsb00023111) |
-| 3 | Franz Tunder, *Gesangswerke* | [`analyse-hfm-weimar/DdT_1_vol_3`](https://github.com/analyse-hfm-weimar/DdT_1_vol_3) | [`bsb00023112`](https://www.digitale-sammlungen.de/en/view/bsb00023112) |
-| 4 | Johann Kuhnau, *Klavierwerke* | [`analyse-hfm-weimar/DdT_1_vol_4`](https://github.com/analyse-hfm-weimar/DdT_1_vol_4) | [`bsb00023113`](https://www.digitale-sammlungen.de/en/view/bsb00023113) |
-| 5 | Johann Rudolph Ahle, *Ausgewählte Gesangswerke* | [`analyse-hfm-weimar/DdT_1_vol_5`](https://github.com/analyse-hfm-weimar/DdT_1_vol_5) | [`bsb00023114`](https://www.digitale-sammlungen.de/en/view/bsb00023114) |
+| 2 | Hans Leo Hassler, *Cantiones sacrae* | [`egorpol/DdT_1_vol_2`](https://github.com/egorpol/DdT_1_vol_2) | [`bsb00023111`](https://www.digitale-sammlungen.de/en/view/bsb00023111) |
+| 3 | Franz Tunder, *Gesangswerke* | [`egorpol/DdT_1_vol_3`](https://github.com/egorpol/DdT_1_vol_3) | [`bsb00023112`](https://www.digitale-sammlungen.de/en/view/bsb00023112) |
+| 4 | Johann Kuhnau, *Klavierwerke* | [`egorpol/DdT_1_vol_4`](https://github.com/egorpol/DdT_1_vol_4) | [`bsb00023113`](https://www.digitale-sammlungen.de/en/view/bsb00023113) |
+| 5 | Johann Rudolph Ahle, *Ausgewählte Gesangswerke* | [`egorpol/DdT_1_vol_5`](https://github.com/egorpol/DdT_1_vol_5) | [`bsb00023114`](https://www.digitale-sammlungen.de/en/view/bsb00023114) |
 | 6 | Matthias Weckmann & Christoph Bernhard, *Solokantaten und Chorwerke mit Instrumentalbegleitung* | [`egorpol/DdT_1_vol_6`](https://github.com/egorpol/DdT_1_vol_6) | [`bsb00023115`](https://www.digitale-sammlungen.de/en/view/bsb00023115) |
 
 ## Planned *Denkmäler deutscher Tonkunst* (1. Folge) editions
