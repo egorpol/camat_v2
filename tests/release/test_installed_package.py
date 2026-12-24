@@ -201,6 +201,10 @@ def test_web_edition_template_is_installed_and_builds(tmp_path: Path) -> None:
         assert template.joinpath(name).read_bytes() == (REPO_ROOT / "camat/web_edition_template" / name).read_bytes()
     schema = files("camat").joinpath("schemas", "site.schema.json")
     assert schema.read_bytes() == (REPO_ROOT / "camat/schemas/site.schema.json").read_bytes()
+    for name in ("recording-index.schema.json", "recording.schema.json"):
+        schema = files("camat").joinpath("schemas", name)
+        assert schema.is_file()
+        assert schema.read_bytes() == (REPO_ROOT / "camat/schemas" / name).read_bytes()
     config = {"title": "Release smoke test", "storage_prefix": "release-smoke",
               "works": [{"id": "basic", "mei": str(MEI_FIXTURE)}]}
     # The release matrix keeps pytest's temp folder inside the checkout, where
