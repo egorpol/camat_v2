@@ -15,26 +15,35 @@ from matplotlib.colors import to_rgba
 from matplotlib.patches import Rectangle
 
 from .music_utils import BinaryMatrixBundle
-from .pattern_search import compute_metrics_for_variant, resize_kernel
+from .pattern_search import (
+    _metric_color_bounds, _score_placements, _validate_metrics, _validate_tversky, resize_kernel,
+)
 
 __all__ = ["search_binary_query", "rank_query_matches", "plot_query_heatmaps",
            "plot_binary_query_match", "plot_query_loss_examples"]
 
-_METRICS = ("normalized_overlap", "normalized_cross_correlation", "cross_covariance")
 _MATCH_COLUMNS = ["score", "time_scale", "transpose_semitones", "row", "col",
                   "grid_onset_QL", "grid_end_QL", "source_onset_QL", "source_end_QL",
-                  "required_cells", "shared_cells", "missing_cells", "overlap", "loss_fraction"]
+                  "required_cells", "shared_cells", "missing_cells", "overlap", "loss_fraction",
+                  "extra_cells", "precision", "iou", "f1"]
 
 
-def rank_query_matches(placements: pd.DataFrame, *, top_n=None, min_score=None, max_time_iou=0.5):
+def _validate_time_overlap(max_time_iou, max_time_overlap_coef):
+    for name, value in (("max_time_iou", max_time_iou), ("max_time_overlap_coef", max_time_overlap_coef)):
+        if value is not None and not 0 <= value <= 1:
+            raise ValueError(f"{name} must be within [0, 1] or None.")
+
+
+def rank_query_matches(placements: pd.DataFrame, *, top_n=None, min_score=None, max_time_iou=0.5,
+                       max_time_overlap_coef: float | None = None):
     """Filter and rank saved query placements without recomputing the search.
 
     Use ``result['placements']`` for the full pool, including scores below the
     search's original threshold. Thresholds are inclusive on unrounded scores.
-    ``top_n=None`` removes the display cap. Greedy time-IoU filtering suppresses
-    overlaps across pitch shifts and time scales; its output is a collection of
-    retained windows, not a count of independent musical occurrences. Ties keep
-    the input order, as in ``search_binary_query``. Input data remains unchanged.
+    ``top_n=None`` removes the display cap. Greedy filtering suppresses time
+    overlaps across pitch shifts and time scales. ``max_time_iou`` divides the
+    intersection by the union, and ``max_time_overlap_coef`` uses the shorter
+    window as denominator. Ties keep the input order.
     """
     if top_n is not None and (not np.isfinite(top_n) or int(top_n) != top_n or top_n < 1):
         raise ValueError("top_n must be a positive integer or None.")
@@ -42,8 +51,7 @@ def rank_query_matches(placements: pd.DataFrame, *, top_n=None, min_score=None, 
         top_n = int(top_n)
     if min_score is not None and not np.isfinite(min_score):
         raise ValueError("min_score must be finite or None.")
-    if max_time_iou is not None and not 0 <= max_time_iou <= 1:
-        raise ValueError("max_time_iou must be within [0, 1] or None.")
+    _validate_time_overlap(max_time_iou, max_time_overlap_coef)
     required = {"score", "grid_onset_QL", "grid_end_QL"}
     if not required.issubset(placements.columns):
         raise ValueError(f"Placements require columns {sorted(required)}.")
@@ -51,18 +59,21 @@ def rank_query_matches(placements: pd.DataFrame, *, top_n=None, min_score=None, 
     if min_score is not None:
         keep &= placements["score"].to_numpy(dtype=float) >= min_score
     ranked = placements.loc[keep].sort_values("score", ascending=False, kind="stable")
-    if max_time_iou is None:
+    if max_time_iou is None and max_time_overlap_coef is None:
         return ranked.iloc[:top_n].reset_index(drop=True)
     starts = ranked["grid_onset_QL"].to_numpy(dtype=float)
     ends = ranked["grid_end_QL"].to_numpy(dtype=float)
     if not (np.isfinite(starts).all() and np.isfinite(ends).all() and (ends > starts).all()):
         raise ValueError("Placement time windows must have finite, increasing bounds.")
     chosen = []
+    lengths = ends - starts
     for i, (start, end) in enumerate(zip(starts, ends)):
         if chosen:
             overlap = np.maximum(0, np.minimum(end, ends[chosen]) - np.maximum(start, starts[chosen]))
-            union = end - start + ends[chosen] - starts[chosen] - overlap
-            if (overlap / union > max_time_iou).any():
+            lengths_chosen = lengths[chosen]
+            if max_time_iou is not None and (overlap / (lengths[i] + lengths_chosen - overlap) > max_time_iou).any():
+                continue
+            if max_time_overlap_coef is not None and (overlap / np.minimum(lengths[i], lengths_chosen) > max_time_overlap_coef).any():
                 continue
         chosen.append(i)
         if top_n is not None and len(chosen) == top_n:
@@ -74,6 +85,7 @@ def search_binary_query(
     host: BinaryMatrixBundle, query: BinaryMatrixBundle, *,
     time_scales=(1.0,), transpositions=(0,), metric="normalized_overlap",
     stride_x=1, top_n=5, min_score=None, max_time_iou=0.5,
+    max_time_overlap_coef: float | None = None, tversky_alpha: float = 1.0, tversky_beta: float = 0.5,
 ) -> dict:
     """Search an independent query over time, tempo scales and pitch placements.
 
@@ -82,7 +94,8 @@ def search_binary_query(
     MIDI queries trim silent pitch margins, retaining their absolute pitch
     labels. ``transpositions="all"`` searches every valid MIDI row in the host
     (uniform semitone shifts of the entire voicing), or all 12 circular chroma
-    shifts. The default ``(0,)`` fixes the query's original pitches/classes.
+    shifts, in ascending semitone order. The default ``(0,)`` fixes the query's
+    original pitches/classes.
     Chroma queries retain all 12 rows and rotate them modulo 12; octave
     equivalents of a transposition are evaluated once. No linear pitch sliding
     or pitch-axis stretching is performed on chroma.
@@ -97,13 +110,11 @@ def search_binary_query(
     variants). ``placements`` retains every finite scored placement BEFORE
     thresholding, overlap suppression and top-N selection; use
     ``rank_query_matches`` to explore other cutoffs without rescoring. Both
-    placement tables include shared/required/missing active-cell counts,
-    ``overlap=shared/required`` and ``loss_fraction=missing/required``. Extra host
-    notes do not increase this loss. Only for normalized-overlap scoring does
-    ``loss_fraction == 1-score``; correlation/covariance are different metrics.
-    Maps retain every score; optional greedy ``max_time_iou`` filtering
-    suppresses candidates sharing more than that time interval IoU with a prior
-    hit, across scales and transpositions. Set it to None to retain neighbors.
+    placement tables include shared, required, missing, and extra cell counts
+    and recall, loss fraction, precision, IoU, and F1. Tversky uses
+    ``tversky_alpha`` for missing cells and ``tversky_beta`` for extra cells.
+    Maps retain every score. ``max_time_iou`` and ``max_time_overlap_coef``
+    independently limit the overlap with a prior hit across scales and shifts.
     Only valid, completely contained placements are scored. A short/empty host
     or strict threshold can produce no matches. Higher scores rank first.
     """
@@ -121,16 +132,15 @@ def search_binary_query(
     resolution = float(host.meta["resolution"])
     if not np.isclose(resolution, query.meta["resolution"], rtol=0, atol=1e-12):
         raise ValueError("Host and query need the same time resolution; regrid the query first.")
-    if metric not in _METRICS:
-        raise ValueError(f"Choose a metric from {_METRICS}.")
+    metrics = _validate_metrics([metric, "precision", "iou", "f1"])
+    alpha, beta = _validate_tversky(tversky_alpha, tversky_beta)
     if top_n is not None and (not np.isfinite(top_n) or int(top_n) != top_n or top_n < 1):
         raise ValueError("top_n must be a positive integer or None.")
     if int(stride_x) != stride_x or stride_x < 1:
         raise ValueError("stride_x must be a positive integer.")
     if min_score is not None and not np.isfinite(min_score):
         raise ValueError("min_score must be finite or None.")
-    if max_time_iou is not None and not 0 <= max_time_iou <= 1:
-        raise ValueError("max_time_iou must be within [0, 1] or None.")
+    _validate_time_overlap(max_time_iou, max_time_overlap_coef)
     scales = list(dict.fromkeys(float(s) for s in time_scales))
     all_shifts = isinstance(transpositions, str) and transpositions == "all"
     if isinstance(transpositions, str) and not all_shifts:
@@ -162,11 +172,13 @@ def search_binary_query(
     if all_shifts:
         # Enumerate raw host rows, preserving the full interval pattern. This
         # also covers a query whose original absolute pitches lie off the host.
-        shifts = list(range(12)) if chroma else [
+        shifts = list(range(12)) if chroma else sorted(
             int(host_axis[row] - query_axis[0])
             for row in range(max(0, len(host_axis) - len(query_axis) + 1))
-        ]
+        )
     series, variants, skipped, candidates = {}, {}, [], []
+    sx = int(stride_x)
+    origin = host.meta.get("source_time_origin", 0.0)
     for scale in scales:
         timed = resize_kernel(base, 1, scale, pitch_mode="fixed", time_mode="events")
         if not shifts:
@@ -189,31 +201,38 @@ def search_binary_query(
                 skipped.append({"time_scale": scale, "transpose_semitones": shift,
                                 "reason": "empty after quantization" if not kernel.any() else "longer than host"})
                 continue
-            arrays, _, _, cols, _, _, _ = compute_metrics_for_variant(
-                host.matrix[row:row+kernel.shape[0]], kernel,
-                metrics=list(dict.fromkeys([metric, "normalized_overlap"])), stride_x=int(stride_x),
-            )
+            work = host.matrix[row:row + kernel.shape[0]]
+            # Use the same summation order for every musical placement.
+            if descending:
+                work, score_kernel = work[::-1], kernel[::-1]
+            else:
+                score_kernel = kernel
+            arrays, raw, active = _score_placements(work, score_kernel, metrics, 1, sx, alpha, beta)
+            cols = range(0, work.shape[1] - kernel.shape[1] + 1, sx)
             scores = arrays[metric][0]
             series[key] = pd.Series(scores, index=cols)
             variants[key] = {"kernel": kernel.copy(), "row": row}
             required_cells = int(kernel.sum())
-            for col, score, overlap in zip(cols, scores, arrays["normalized_overlap"][0]):
+            for i, (col, score) in enumerate(zip(cols, scores)):
                 if not np.isfinite(score):
                     continue
-                shared_cells = int(np.rint(overlap * required_cells))
+                shared_cells = int(raw[0, i])
                 missing_cells = required_cells - shared_cells
                 start, end = col * resolution, (col + kernel.shape[1]) * resolution
-                origin = host.meta.get("source_time_origin", 0.0)
                 candidates.append({"score": float(score), "time_scale": scale, "transpose_semitones": shift,
                                    "row": row, "col": col, "grid_onset_QL": start, "grid_end_QL": end,
                                    "source_onset_QL": start + origin, "source_end_QL": end + origin,
                                    "required_cells": required_cells, "shared_cells": shared_cells,
                                    "missing_cells": missing_cells, "overlap": shared_cells / required_cells,
-                                   "loss_fraction": missing_cells / required_cells})
+                                   "loss_fraction": missing_cells / required_cells,
+                                   "extra_cells": int(active[0, i]) - shared_cells,
+                                   "precision": arrays["precision"][0, i], "iou": arrays["iou"][0, i],
+                                   "f1": arrays["f1"][0, i]})
     maps = pd.DataFrame(series).T.sort_index(axis=1)
     maps.index = pd.MultiIndex.from_tuples(list(series), names=["time_scale", "transpose_semitones"])
     placements = pd.DataFrame(candidates, columns=_MATCH_COLUMNS)
-    matches = rank_query_matches(placements, top_n=top_n, min_score=min_score, max_time_iou=max_time_iou)
+    matches = rank_query_matches(placements, top_n=top_n, min_score=min_score, max_time_iou=max_time_iou,
+                                 max_time_overlap_coef=max_time_overlap_coef)
     return {"maps": maps, "variants": variants, "matches": matches, "placements": placements,
             "skipped": pd.DataFrame(skipped, columns=["time_scale", "transpose_semitones", "reason"]),
             "metric": metric, "representation": "chroma" if chroma else "MIDI"}
@@ -230,6 +249,10 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
     """
     if not results:
         raise ValueError("Provide at least one search result to plot.")
+    if colors is not None:
+        colors = list(colors)
+        if not colors:
+            raise ValueError("colors must contain at least one color.")
     maps_to_plot = [result["maps"].groupby(level="time_scale", sort=False).max()
                     if aggregate_transpositions and not result["maps"].empty else result["maps"]
                     for result in results.values()]
@@ -244,10 +267,11 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
         times = np.asarray(maps.columns, dtype=float) * resolution
         step = times[1]-times[0] if len(times) > 1 else resolution
         metric = result["metric"]
-        bounds = (0, 1) if metric == "normalized_overlap" else ((-1, 1) if metric == "normalized_cross_correlation" else (None, None))
+        bounds = _metric_color_bounds(metric) or (None, None)
+        left, right = times[0] - step / 2, times[-1] + step / 2
         heat = ax.imshow(maps.to_numpy(), aspect="auto", interpolation="nearest", cmap="viridis",
                          vmin=bounds[0], vmax=bounds[1], origin="upper",
-                         extent=(times[0]-step/2, times[-1]+step/2, len(maps)-0.5, -0.5))
+                         extent=(left, right, len(maps)-0.5, -0.5))
         labels = ([f"time ×{s:g}" for s in maps.index] if aggregate_transpositions else
                   [f"time ×{s:g}; {t:+g} st" for s, t in maps.index])
         ax.set_yticks(range(len(maps)), labels)
@@ -258,8 +282,13 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
             if not 0 <= selected_rank < len(result["matches"]):
                 continue
             hit = result["matches"].iloc[selected_rank]
-            key = hit["time_scale"] if aggregate_transpositions else (hit["time_scale"], hit["transpose_semitones"])
-            row = maps.index.get_loc(key)
+            key = (hit["time_scale"], hit["transpose_semitones"])
+            if key not in result["maps"].index or not min(left, right) <= hit["grid_onset_QL"] <= max(left, right):
+                continue
+            row = maps.index.get_loc(key[0] if aggregate_transpositions else key)
+            if colors is not None and selected_rank >= len(colors):
+                plt.close(fig)
+                raise ValueError(f"colors must contain at least {selected_rank + 1} entries to annotate rank {selected_rank}.")
             color = colors[selected_rank] if colors is not None else plt.get_cmap("tab10")(selected_rank % 10)
             ax.annotate(str(selected_rank + 1), (hit["grid_onset_QL"], row), ha="center", va="center",
                         color="white", fontsize=9, weight="bold",

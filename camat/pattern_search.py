@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
+from functools import lru_cache
+from numbers import Integral, Real
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -27,6 +30,67 @@ __all__ = [
 ]
 
 
+_METRIC_LABELS = {
+    "normalized_overlap": "Normalised overlap",
+    "precision": "Precision",
+    "iou": "Intersection over union",
+    "jaccard": "Jaccard",
+    "f1": "F1",
+    "dice": "Dice",
+    "tversky": "Tversky",
+    "cross_covariance": "Cross-covariance",
+    "normalized_cross_correlation": "Normalised cross-correlation",
+}
+_SET_METRICS = {"precision", "iou", "jaccard", "f1", "dice", "tversky"}
+_CROSS_METRICS = {"cross_covariance", "normalized_cross_correlation"}
+
+
+def _validate_metrics(metrics):
+    names = {}
+    for name in metrics:
+        if not isinstance(name, str) or name not in _METRIC_LABELS:
+            raise ValueError(f"Unknown metric {name!r}. Choose from {', '.join(_METRIC_LABELS)}.")
+        names[name] = None
+    return list(names)
+
+
+def _metric_color_bounds(metric):
+    if metric in _SET_METRICS or metric == "normalized_overlap":
+        return 0, 1
+    if metric == "normalized_cross_correlation":
+        return -1, 1
+    return None
+
+
+def _validate_tversky(alpha, beta):
+    try:
+        alpha, beta = float(alpha), float(beta)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("tversky_alpha and tversky_beta must be finite and nonnegative.") from exc
+    if not all(math.isfinite(weight) and weight >= 0 for weight in (alpha, beta)):
+        raise ValueError("tversky_alpha and tversky_beta must be finite and nonnegative.")
+    return alpha, beta
+
+
+def _as_finite_grid(value, name):
+    arr = np.asarray(value, dtype=float)
+    if arr.ndim != 2 or not arr.size:
+        raise ValueError(f"{name} must be a nonempty 2D array.")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name} values must be finite.")
+    return arr
+
+
+def _validate_set_grids(matrix, kernel):
+    if any(np.any((grid < 0) | (grid > 1)) for grid in (matrix, kernel)):
+        raise ValueError("Set-overlap metrics require matrix and kernel values in [0, 1].")
+
+
+def _validate_row_order(row_order):
+    if row_order not in (None, "low_to_high", "high_to_low"):
+        raise ValueError("row_order must be None, 'low_to_high', or 'high_to_low'.")
+
+
 def _augmentation_options(method, pitch_mode, time_mode, rounding):
     options = []
     for value, name, choices in (
@@ -44,6 +108,8 @@ def _augmentation_options(method, pitch_mode, time_mode, rounding):
 
 def _quantize_coordinates(values, rounding):
     # 'nearest' follows Python/NumPy's half-to-even rule, including output size.
+    nearest = np.rint(values)
+    values = np.where(np.isclose(values, nearest, rtol=0, atol=1e-9), nearest, values)
     operation = {"nearest": np.rint, "floor": np.floor, "ceil": np.ceil}[rounding]
     return operation(values).astype(int)
 
@@ -103,6 +169,7 @@ def resize_kernel(
     pitch_mode: str = "stretch",
     time_mode: str = "resample",
     rounding: str = "nearest",
+    row_order: Optional[str] = None,
 ) -> np.ndarray:
     """Augment a pitch × time kernel with explicit pitch and time policies.
 
@@ -111,8 +178,8 @@ def resize_kernel(
     arr : numpy.ndarray
         Nonempty 2D grid. Binary values or nonnegative finite weights.
     scale_y, scale_x : float
-        Finite positive pitch and time factors. Row 0 and time boundary 0 are
-        the anchors. The result has local coordinates, independent of MIDI labels.
+        Finite positive pitch and time factors. Time is anchored at boundary 0.
+        The result has local coordinates, independent of MIDI labels.
     method : {"nearest", "bilinear", "area"}
         Sampling for stretched pitch rows and resampled time columns.
         ``nearest`` uses cell centres and repeats cells exactly at integer
@@ -137,6 +204,9 @@ def resize_kernel(
         Quantization for interval coordinates and event boundaries. ``nearest``
         rounds halves to even. This does not change geometric box rounding or
         the sampling positions used by ``method``.
+    row_order : {None, "low_to_high", "high_to_low"}
+        With an explicit pitch order, anchor the pitch transform at the lowest
+        row and return that order. With None, anchor at storage row 0.
 
     Notes
     -----
@@ -160,6 +230,7 @@ def resize_kernel(
     scale_y, scale_x = float(scale_y), float(scale_x)
     if not all(math.isfinite(s) and s > 0 for s in (scale_y, scale_x)):
         raise ValueError("Scale factors must be finite and positive.")
+    _validate_row_order(row_order)
     method, pitch_mode, time_mode, rounding = _augmentation_options(
         method, pitch_mode, time_mode, rounding
     )
@@ -170,15 +241,27 @@ def resize_kernel(
         timed = _resample_axis(arr, width, 1, method)
     if pitch_mode == "fixed":
         return timed
+    descending = row_order == "high_to_low"
+    if descending:
+        timed = timed[::-1]
     if pitch_mode == "intervals":
         rows = _quantize_coordinates(np.arange(arr.shape[0]) * scale_y, rounding)
         result = np.zeros((int(rows[-1]) + 1, timed.shape[1]), dtype=float)
         np.maximum.at(result, rows, timed)
-        return result
-    height = max(1, int(round(arr.shape[0] * scale_y)))
-    return _resample_axis(timed, height, 0, method)
+    else:
+        height = max(1, int(round(arr.shape[0] * scale_y)))
+        result = _resample_axis(timed, height, 0, method)
+    return result[::-1] if descending else result
 
 def summarize_best(name: str, data: np.ndarray, labels_y: List, labels_x: List) -> Optional[Tuple[float, int, int]]:
+    """Print the best score with its axis labels.
+
+    Returns
+    -------
+    tuple or None
+        Score, row position, and column position, or None for a map without
+        finite scores.
+    """
     finite_mask = np.isfinite(data)
     if not finite_mask.any():
         print(f"{name}: no finite values to summarise.")
@@ -190,6 +273,13 @@ def summarize_best(name: str, data: np.ndarray, labels_y: List, labels_x: List) 
 
 
 def top_matches(name: str, data: np.ndarray, labels_y: List, labels_x: List, top_n: Optional[int], threshold: Optional[float] = None) -> List[Tuple[float, int, int]]:
+    """Print up to ``top_n`` finite scores above or equal to ``threshold``.
+
+    Returns
+    -------
+    list of tuple
+        Score, row position, and column position for each reported placement.
+    """
     if top_n is None or top_n <= 0:
         return []
     flat = data.reshape(-1)
@@ -213,12 +303,28 @@ def top_matches(name: str, data: np.ndarray, labels_y: List, labels_x: List, top
 
 
 def apply_threshold(data: np.ndarray, threshold: Optional[float]):
+    """Mask scores below an inclusive threshold.
+
+    Returns
+    -------
+    numpy.ndarray
+        Scores with values below the threshold replaced by NaN. With None,
+        return the input array.
+    """
     if threshold is None:
         return data
     return np.where(data >= threshold, data, np.nan)
 
 
 def finite_bounds(data: np.ndarray) -> Tuple[float, float]:
+    """Find color bounds from the finite scores.
+
+    Returns
+    -------
+    tuple of float
+        Minimum and maximum, widening a constant range. Defaults to (0, 1)
+        when there are no finite scores.
+    """
     finite = data[np.isfinite(data)]
     if finite.size == 0:
         return 0.0, 1.0
@@ -230,6 +336,17 @@ def finite_bounds(data: np.ndarray) -> Tuple[float, float]:
 
 
 def plot_matplotlib_single(title: str, data: np.ndarray, *, threshold: Optional[float] = None, color_bounds: Optional[Tuple[float, float]] = None, cmap: str = "viridis") -> None:
+    """Display a score heatmap with Matplotlib.
+
+    Parameters
+    ----------
+    threshold : float, optional
+        Mask scores below this value.
+    color_bounds : tuple of float, optional
+        Lower and upper limits for the color scale.
+    cmap : str
+        Matplotlib colormap name.
+    """
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(9, 6))
@@ -250,6 +367,15 @@ _BOKEH_NOTEBOOK_INITIALIZED = False
 
 
 def plot_bokeh_single(title: str, data: np.ndarray, *, threshold: Optional[float] = None, color_bounds: Optional[Tuple[float, float]] = None) -> None:
+    """Display an interactive score heatmap with Bokeh.
+
+    Parameters
+    ----------
+    threshold : float, optional
+        Mask scores below this value.
+    color_bounds : tuple of float, optional
+        Lower and upper limits for the color scale. Defaults to finite bounds.
+    """
     global _BOKEH_NOTEBOOK_INITIALIZED
     # Initialize inline output once when running in a notebook
     if not _BOKEH_NOTEBOOK_INITIALIZED:
@@ -291,6 +417,15 @@ def plot_bokeh_single(title: str, data: np.ndarray, *, threshold: Optional[float
 
 
 def plot_kernel(title: str, kernel: np.ndarray, *, backend: str = "plt", cmap: str = "viridis") -> None:
+    """Display a pitch-by-time kernel.
+
+    Parameters
+    ----------
+    backend : {"plt", "bokeh", "both"}
+        Plotting backend or backends.
+    cmap : str
+        Matplotlib colormap name.
+    """
     if backend in ("plt", "both"):
         import matplotlib.pyplot as plt
 
@@ -443,6 +578,215 @@ def _window_overlap(windows, kernel):
     return np.einsum("ijuv,uv->ij", windows, kernel, optimize=False)
 
 
+@lru_cache(maxsize=128)
+def _fast_fft_length(size):
+    """Find the smallest 5-smooth transform length at least as large as size."""
+    while True:
+        remainder = size
+        for factor in (2, 3, 5):
+            while remainder % factor == 0:
+                remainder //= factor
+        if remainder == 1:
+            return size
+        size += 1
+
+
+def _is_binary(grid):
+    return np.all((grid == 0) | (grid == 1))
+
+
+def _valid_correlation(work, kernel, sy, sx, *, integer=False, nonnegative=False):
+    h, w = kernel.shape
+    nh, nw = work.shape[0] - h + 1, work.shape[1] - w + 1
+    sampled = ((nh + sy - 1) // sy) * ((nw + sx - 1) // sx)
+    if sampled * kernel.size <= max(100_000, 12 * work.size):
+        return _window_overlap(_sampled_windows(work, kernel.shape, sy, sx), kernel)
+
+    shape = tuple(_fast_fft_length(n) for n in work.shape)
+    axes = (-2, -1)
+
+    def correlate(left, right):
+        spectrum = np.fft.rfft2(left, s=shape, axes=axes)
+        spectrum *= np.fft.rfft2(right, s=shape, axes=axes).conj()
+        # Only the valid region of the circular correlation has no wraparound.
+        return np.fft.irfft2(spectrum, s=shape, axes=axes)[:nh:sy, :nw:sx].copy()
+
+    scores = correlate(work, kernel)
+    if integer:
+        return np.rint(scores, out=scores)
+    if nonnegative:
+        # Detect exact zeros by support so FFT noise cannot create false hits
+        # or erase genuinely small positive overlaps.
+        error = 64 * np.finfo(float).eps * work.max() * kernel.sum()
+        uncertain = scores <= error
+        if uncertain.any():
+            supported = correlate(work > 0, kernel > 0) > 0.5
+            scores[uncertain & ~supported] = 0.0
+            for i, j in np.argwhere(uncertain & supported):
+                patch = work[i * sy:i * sy + h, j * sx:j * sx + w]
+                scores[i, j] = np.sum(patch * kernel)
+    return scores
+
+
+def _window_sums(grid, shape, sy, sx, *, dtype=float):
+    """Sum rectangular windows with a padded 2D integral image."""
+    h, w = shape
+    integral = np.zeros((grid.shape[0] + 1, grid.shape[1] + 1), dtype=dtype)
+    interior = integral[1:, 1:]
+    np.cumsum(grid, axis=1, dtype=dtype, out=interior)
+    np.cumsum(interior, axis=0, out=interior)
+    return (integral[h::sy, w::sx] - integral[:-h:sy, w::sx]
+            - integral[h::sy, :-w:sx] + integral[:-h:sy, :-w:sx])
+
+
+def _soft_window_weights(work, shape, sy, sx):
+    active = _window_sums(work, shape, sy, sx)
+    # A quiet patch can have much less weight than the prefixes surrounding it.
+    error = 16 * np.finfo(float).eps * sum(work.shape) * work.sum()
+    uncertain = active <= error
+    if uncertain.any():
+        occupied = _window_sums(work > 0, shape, sy, sx, dtype=np.int64) > 0
+        active[~occupied] = 0.0
+        h, w = shape
+        for i, j in np.argwhere(uncertain & occupied):
+            active[i, j] = work[i * sy:i * sy + h, j * sx:j * sx + w].sum()
+    return active
+
+
+def _centered(grid):
+    if np.all(grid == grid.flat[0]):
+        return np.zeros_like(grid)
+    centered = grid - grid.mean()
+    grid_sq = float(np.sum(grid * grid))
+    if grid_sq > 0.0 and float(np.sum(centered * centered)) <= 1e-24 * grid_sq:
+        return np.zeros_like(grid)
+    return centered
+
+
+def _normalized_correlation(covariance, denominator):
+    scores = np.divide(covariance, denominator, out=np.zeros_like(covariance), where=denominator > 0)
+    scores = np.clip(scores, -1.0, 1.0)
+    # A perfect match can round a few ulps below one.
+    return np.where(np.abs(scores) >= 1 - 8 * np.finfo(float).eps, np.sign(scores), scores)
+
+
+def _set_overlap_scores(metrics, shared, required, active, alpha, beta):
+    shared = np.clip(shared, 0, np.minimum(required, active))
+    missing, extra = required - shared, active - shared
+    scores = {}
+    for metric in metrics:
+        numerator = shared
+        if metric == "precision":
+            denominator = active
+        elif metric in ("iou", "jaccard"):
+            denominator = required + extra
+        elif metric in ("f1", "dice"):
+            numerator, denominator = 2 * shared, required + active
+        else:
+            scale = max(1.0, alpha, beta)
+            numerator = shared / scale
+            denominator = numerator + (alpha / scale) * missing + (beta / scale) * extra
+        scores[metric] = np.clip(
+            np.divide(numerator, denominator, out=np.zeros_like(shared), where=denominator > 0),
+            0.0, 1.0,
+        )
+    return scores
+
+
+def _cross_statistics(work, kernel, sy, sx, raw, active, binary_work, binary_kernel):
+    """Return centered dot products, window variance sums, and kernel norm."""
+    kernel_centered = _centered(kernel)
+    kernel_norm = np.linalg.norm(kernel_centered)
+    if not kernel_norm or np.all(work == work.flat[0]):
+        return np.zeros_like(raw), np.zeros_like(raw), kernel_norm
+
+    n = kernel.size
+    if binary_work:
+        variance = (active * (n - active)) / n
+        if binary_kernel:
+            covariance = (n * raw - active * kernel.sum()) / n
+        else:
+            covariance = (_valid_correlation(work, kernel_centered, sy, sx)
+                          - (active / n) * kernel_centered.sum())
+        covariance[variance == 0] = 0.0
+        return covariance, variance, kernel_norm
+
+    shifted = work - work.mean()
+    squared = shifted * shifted
+    work_sq_total = float(np.sum(work * work))
+    if work_sq_total > 0.0 and float(squared.sum()) <= 1e-24 * work_sq_total:
+        return np.zeros_like(raw), np.zeros_like(raw), kernel_norm
+    sums = _window_sums(shifted, kernel.shape, sy, sx)
+    variance = _window_sums(squared, kernel.shape, sy, sx) - sums * (sums / n)
+    covariance = (_valid_correlation(shifted, kernel_centered, sy, sx)
+                  - (sums / n) * kernel_centered.sum())
+
+    # Prefix sums accumulate error even from a large outlier outside the
+    # window. Recompute locally when that error could dominate its variance.
+    noise = np.finfo(float).eps * (sum(work.shape) + n)
+    suspicious = variance <= max(32 * noise * float(squared.sum()), 1e-24 * work_sq_total)
+    if suspicious.any():
+        h, w = kernel.shape
+        varying = np.zeros_like(suspicious)
+        if h > 1:
+            varying |= _window_sums(work[1:] != work[:-1], (h - 1, w), sy, sx, dtype=np.int64) > 0
+        if w > 1:
+            varying |= _window_sums(work[:, 1:] != work[:, :-1], (h, w - 1), sy, sx, dtype=np.int64) > 0
+        covariance[~varying] = 0.0
+        variance[~varying] = 0.0
+        flagged = suspicious & varying
+        if flagged.any():
+            for i in np.flatnonzero(flagged.any(axis=1)):
+                js = np.flatnonzero(flagged[i])
+                band = work[i * sy:i * sy + h]
+                row_view = np.lib.stride_tricks.sliding_window_view(band, w, axis=1)
+                for start in range(0, len(js), 256):
+                    chunk = js[start:start + 256]
+                    patches = np.moveaxis(row_view[:, chunk * sx], 1, 0)
+                    centered = patches - patches.mean(axis=(1, 2), keepdims=True)
+                    var = np.einsum("ijk,ijk->i", centered, centered)
+                    patch_sq = np.einsum("ijk,ijk->i", patches, patches)
+                    const_mask = var <= 1e-24 * patch_sq
+                    cov = np.einsum("ijk,jk->i", centered, kernel_centered)
+                    var[const_mask] = 0.0
+                    cov[const_mask] = 0.0
+                    variance[i, chunk] = var
+                    covariance[i, chunk] = cov
+    return covariance, variance, kernel_norm
+
+
+def _score_placements(work, kernel, metrics, sy, sx, alpha, beta):
+    """Score one valid working grid and retain shared statistics for callers."""
+    sets = [m for m in metrics if m in _SET_METRICS]
+    cross = _CROSS_METRICS.intersection(metrics)
+    binary_work, binary_kernel = _is_binary(work), _is_binary(kernel)
+    nonnegative = bool(sets) or (float(work.min()) >= 0.0 and float(kernel.min()) >= 0.0)
+    raw = _valid_correlation(work, kernel, sy, sx, integer=binary_work and binary_kernel,
+                             nonnegative=nonnegative)
+    weight = float(kernel.sum())
+    arrays = {}
+    if "normalized_overlap" in metrics:
+        arrays["normalized_overlap"] = raw / weight if weight else raw.copy()
+    active = None
+    if binary_work and (sets or cross):
+        active = _window_sums(work, kernel.shape, sy, sx, dtype=np.int64)
+    elif sets:
+        active = _soft_window_weights(work, kernel.shape, sy, sx)
+    if sets:
+        arrays.update(_set_overlap_scores(sets, raw, weight, active, alpha, beta))
+    if cross:
+        covariance, variance, kernel_norm = _cross_statistics(
+            work, kernel, sy, sx, raw, active, binary_work, binary_kernel
+        )
+        if "cross_covariance" in cross:
+            arrays["cross_covariance"] = covariance
+        if "normalized_cross_correlation" in cross:
+            arrays["normalized_cross_correlation"] = _normalized_correlation(
+                covariance, np.sqrt(np.maximum(0.0, variance)) * kernel_norm
+            )
+    return {name: arrays[name] for name in metrics}, raw, active
+
+
 def convolution_map(
     matrix: np.ndarray,
     kernel: np.ndarray,
@@ -485,8 +829,18 @@ def convolution_map(
     }
     if not rows or not cols:
         return np.full((len(rows), len(cols)), np.nan), rows, cols, meta
-    windows = _sampled_windows(work, K.shape, stride_y, stride_x)
-    scores = _window_overlap(windows, K)
+    sy, sx = max(1, int(stride_y)), max(1, int(stride_x))
+    if np.isfinite(work).all() and np.isfinite(K).all():
+        scores = _valid_correlation(
+            work,
+            K,
+            sy,
+            sx,
+            integer=_is_binary(work) and _is_binary(K),
+            nonnegative=float(work.min()) >= 0.0 and float(K.min()) >= 0.0,
+        )
+    else:
+        scores = _window_overlap(_sampled_windows(work, K.shape, sy, sx), K)
     if normalize:
         weight = float(K.sum())
         if weight:
@@ -494,19 +848,67 @@ def convolution_map(
     return scores, rows, cols, meta
 
 
+def _numeric_axis(labels):
+    if labels and all(
+        not isinstance(value, (bool, np.bool_))
+        and isinstance(value, (Real, Decimal))
+        and math.isfinite(value)
+        for value in labels
+    ):
+        return labels
+    return []
+
+
 def _host_axis_labels(full_labels: List, positions: List[int], pad: int) -> List:
     n = len(full_labels)
-    labels: List = []
-    for pos in positions:
-        host_i = int(pos) - int(pad)
-        if 0 <= host_i < n:
-            labels.append(full_labels[host_i])
-        else:
-            labels.append(host_i)
-    return labels
+    indices = [int(pos) - pad for pos in positions]
+    if all(0 <= i < n for i in indices):
+        return [full_labels[i] for i in indices]
+
+    numeric = _numeric_axis(full_labels)
+    integral = all(isinstance(value, Integral) for value in numeric)
+    values = [int(value) if integral else Decimal(str(value if isinstance(value, Decimal) else float(value)))
+              for value in numeric]
+    steps = [b - a for a, b in zip(values, values[1:])]
+    uniform = False
+    if len(values) == 1:
+        left_step, uniform = 1, True
+    elif steps and (all(step > 0 for step in steps) or all(step < 0 for step in steps)):
+        left_step, right_step = steps[0], steps[-1]
+        uniform = (all(step == left_step for step in steps) if integral else
+                   np.allclose([float(step) for step in steps], float(left_step), rtol=1e-9, atol=0))
+    else:
+        values = []
+
+    occupied = set(full_labels)
+    padding_labels = {}
+    for i in dict.fromkeys(indices):
+        if 0 <= i < n:
+            continue
+        if values:
+            label = values[0] + i * left_step if i < 0 or uniform else values[-1] + (i - n + 1) * right_step
+            if not integral:
+                label = float(label)
+            if label not in occupied and math.isfinite(label):
+                padding_labels[i] = label
+                occupied.add(label)
+                continue
+        label = f"pad({i})"
+        while label in occupied:
+            label += "_"
+        padding_labels[i] = label
+        occupied.add(label)
+    return [full_labels[i] if 0 <= i < n else padding_labels[i] for i in indices]
 
 
 def build_scale_variants(kernel_scale_axes: List[str], kernel_scale_factors: List[float]) -> List[Dict[str, float]]:
+    """Build ordered, deduplicated scale variants for the requested axes.
+
+    Returns
+    -------
+    list of dict
+        Axis, factor, pitch and time scales, and display label for each variant.
+    """
     scale_variants: List[Dict[str, float]] = []
     seen_scales: set[Tuple[float, float]] = set()
     for axis in kernel_scale_axes:
@@ -534,73 +936,59 @@ def compute_metrics_for_variant(
     *,
     stride_y: int = 1,
     stride_x: int = 1,
-    metrics: List[str] = None,
+    metrics: Optional[List[str]] = None,
     padding: str = "valid",
+    tversky_alpha: float = 1.0,
+    tversky_beta: float = 0.5,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, pd.DataFrame], List[int], List[int], int, int, np.ndarray]:
-    metrics = list(metrics or [])
+    """Score sampled kernel placements on a finite two-dimensional grid.
+
+    Parameters
+    ----------
+    matrix, scaled_kernel : array-like
+        Host and template. Set-overlap metrics require values in [0, 1].
+    stride_y, stride_x : int
+        Steps between sampled top-lefts along the pitch and time axes.
+    metrics : sequence of str, optional
+        Metric names in output order. Repeated names are evaluated once.
+    padding : {"valid", "same"}
+        With "same", the artificial zero-padding border is silence for all
+        scores, including normalized cross-correlation.
+    tversky_alpha, tversky_beta : float
+        Finite nonnegative weights on missing kernel and extra host cells.
+
+    Returns
+    -------
+    tuple
+        Metric arrays, metric DataFrames, row and column starts on the working
+        grid, top and left padding widths, and the working grid.
+    """
+    metrics = _validate_metrics(() if metrics is None else metrics)
+    alpha, beta = _validate_tversky(tversky_alpha, tversky_beta)
+    matrix = _as_finite_grid(matrix, "matrix")
+    kernel = _as_finite_grid(scaled_kernel, "scaled_kernel")
+    if _SET_METRICS.intersection(metrics):
+        _validate_set_grids(matrix, kernel)
+    arrays, rows, cols, pad_y, pad_x, work, _ = _compute_variant(
+        matrix, kernel, stride_y, stride_x, metrics, padding, alpha, beta
+    )
+    return arrays, {name: pd.DataFrame(data) for name, data in arrays.items()}, rows, cols, pad_y, pad_x, work
+
+
+def _compute_variant(matrix, kernel, stride_y, stride_x, metrics, padding, alpha, beta):
     mode = _normalize_padding(padding)
-    work = np.asarray(matrix, dtype=float)
-    kernel = np.asarray(scaled_kernel, dtype=float)
+    work = matrix
     pad_y = pad_x = 0
     if mode == "same":
         work, pad_y, pad_x = pad_for_same(work, kernel)
     elif kernel.shape[0] > work.shape[0] or kernel.shape[1] > work.shape[1]:
         raise ValueError("Scaled kernel is larger than the source matrix.")
 
-    window_shape = kernel.shape
-    out_rows = work.shape[0] - window_shape[0] + 1
-    out_cols = work.shape[1] - window_shape[1] + 1
-    if out_rows <= 0 or out_cols <= 0:
-        raise ValueError("Kernel cannot slide within the source matrix.")
-
-    windows = _sampled_windows(work, window_shape, stride_y, stride_x)
-    conv_scores = _window_overlap(windows, kernel)
-
-    row_positions = list(range(0, out_rows, max(1, int(stride_y))))
-    col_positions = list(range(0, out_cols, max(1, int(stride_x))))
-
-    metric_arrays: Dict[str, np.ndarray] = {}
-    metric_dfs: Dict[str, pd.DataFrame] = {}
-
-    if 'normalized_overlap' in metrics:
-        kernel_weight = float(scaled_kernel.sum())
-        if kernel_weight != 0.0:
-            conv_norm = conv_scores / kernel_weight
-        else:
-            conv_norm = conv_scores.copy()
-        metric_arrays['normalized_overlap'] = conv_norm
-        metric_dfs['normalized_overlap'] = pd.DataFrame(conv_norm)
-
-    needs_cross = any(m in metrics for m in ('cross_covariance', 'normalized_cross_correlation'))
-    if needs_cross:
-        windows_flat = windows.reshape(len(row_positions), len(col_positions), -1)
-        kernel_flat = scaled_kernel.reshape(-1)
-        kernel_mean = kernel_flat.mean()
-        kernel_zero_mean = kernel_flat - kernel_mean
-        kernel_norm_val = float(np.linalg.norm(kernel_zero_mean))
-        window_means = windows_flat.mean(axis=2, keepdims=True)
-        windows_zero_mean = windows_flat - window_means
-        window_norms = np.linalg.norm(windows_zero_mean, axis=2)
-        cross_cov_full = np.tensordot(windows_zero_mean, kernel_zero_mean, axes=([2], [0]))
-
-        if 'cross_covariance' in metrics:
-            cross_cov = cross_cov_full
-            metric_arrays['cross_covariance'] = cross_cov
-            metric_dfs['cross_covariance'] = pd.DataFrame(cross_cov)
-
-        if 'normalized_cross_correlation' in metrics:
-            denominator = window_norms * kernel_norm_val
-            norm_cross_full = np.divide(
-                cross_cov_full,
-                denominator,
-                out=np.zeros_like(cross_cov_full),
-                where=denominator > 0,
-            )
-            norm_cross = norm_cross_full
-            metric_arrays['normalized_cross_correlation'] = norm_cross
-            metric_dfs['normalized_cross_correlation'] = pd.DataFrame(norm_cross)
-
-    return metric_arrays, metric_dfs, row_positions, col_positions, pad_y, pad_x, work
+    sy, sx = max(1, int(stride_y)), max(1, int(stride_x))
+    rows = list(range(0, work.shape[0] - kernel.shape[0] + 1, sy))
+    cols = list(range(0, work.shape[1] - kernel.shape[1] + 1, sx))
+    arrays, raw, _ = _score_placements(work, kernel, metrics, sy, sx, alpha, beta)
+    return arrays, rows, cols, pad_y, pad_x, work, raw
 
 
 def run_pattern_search(
@@ -616,6 +1004,7 @@ def run_pattern_search(
     kernel_pitch_mode: str = "stretch",
     kernel_time_mode: str = "resample",
     kernel_rounding: str = "nearest",
+    kernel_row_order: Optional[str] = None,
     binarize_scaled_kernel: bool = True,
     binarize_threshold: float = 0.5,
     share_y_scaling: bool = True,
@@ -625,12 +1014,15 @@ def run_pattern_search(
     plot_scaled_kernels: bool = False,
     top_n_matches: Optional[int] = 20,
     padding: str = "valid",
+    tversky_alpha: float = 1.0,
+    tversky_beta: float = 0.5,
 ) -> Tuple[Dict[str, Dict[str, pd.DataFrame]], Dict[str, np.ndarray], Optional[str], Optional[pd.DataFrame]]:
     """Slide ``kernel_source`` over ``matrix_source`` and score each placement.
 
     ``padding="valid"`` (default) keeps only placements where the kernel fits
     inside the host. ``padding="same"`` zero-pads the host so the score map can
-    match the host size at stride 1; hanging cells are silence (0). Result
+    match the host size at stride 1. Artificial zero-padding borders are
+    treated as silence (0) for all scores, including NCC. Result
     index/column labels are host top-left coordinates and may be negative
     under ``"same"``.
 
@@ -641,46 +1033,45 @@ def run_pattern_search(
     uses ``kernel_resize_method`` (``"nearest"``, ``"bilinear"``, or ``"area"``).
     ``kernel_rounding`` controls interval/event quantization (``"nearest"``,
     ``"floor"``, ``"ceil"``). Defaults retain geometric nearest-cell resizing.
+    ``kernel_row_order`` controls the pitch anchor. A strictly descending
+    numeric kernel DataFrame index implies ``"high_to_low"`` when omitted.
     Nondefault augmentation choices are recorded in variant keys.
     ``normalized_overlap`` measures the fraction of active kernel weight found
-    in the host; extra host notes are not penalized. A score of 1 is containment,
-    not necessarily equality. ``normalized_cross_correlation`` also uses zeros.
+    in the host. Precision, IoU (Jaccard), F1 (Dice), and Tversky also account
+    for extra host weight. Tversky weights missing cells by ``tversky_alpha``
+    and extra cells by ``tversky_beta``.
     """
     padding = _normalize_padding(padding)
+    selected_metrics = _validate_metrics(metrics_to_run)
+    if not selected_metrics:
+        raise ValueError('metrics_to_run does not include any supported metrics.')
+    alpha, beta = _validate_tversky(tversky_alpha, tversky_beta)
+    _validate_row_order(kernel_row_order)
     kernel_resize_method, kernel_pitch_mode, kernel_time_mode, kernel_rounding = (
         _augmentation_options(
             kernel_resize_method, kernel_pitch_mode, kernel_time_mode, kernel_rounding
         )
     )
+    matrix = _as_finite_grid(matrix_source, "matrix_source")
+    row_name = col_name = None
     if isinstance(matrix_source, pd.DataFrame):
-        matrix = matrix_source.to_numpy(dtype=float)
         row_labels_full = list(matrix_source.index)
         col_labels_full = list(matrix_source.columns)
+        row_name, col_name = matrix_source.index.name, matrix_source.columns.name
     else:
-        matrix = np.asarray(matrix_source, dtype=float)
-        if matrix.ndim != 2:
-            raise ValueError('matrix_source must be a 2D table or array.')
         row_labels_full = list(range(matrix.shape[0]))
         col_labels_full = list(range(matrix.shape[1]))
 
-    if isinstance(kernel_source, pd.DataFrame):
-        kernel_array = kernel_source.to_numpy(dtype=float)
-    else:
-        kernel_array = np.asarray(kernel_source, dtype=float)
-
-    if kernel_array.ndim != 2:
-        raise ValueError('kernel_source must be a 2D structure to act as a kernel.')
-    if kernel_array.size == 0:
-        raise ValueError('kernel_source is empty; draw a pattern before running the analysis.')
-
-    available_metrics = {
-        'normalized_overlap': {'label': 'Normalised overlap'},
-        'cross_covariance': {'label': 'Cross-covariance'},
-        'normalized_cross_correlation': {'label': 'Normalised cross-correlation'},
-    }
-    selected_metrics = [m for m in metrics_to_run if m in available_metrics]
-    if not selected_metrics:
-        raise ValueError('metrics_to_run does not include any supported metrics.')
+    explicit_row_order = kernel_row_order is not None
+    if not explicit_row_order and isinstance(kernel_source, pd.DataFrame):
+        labels = _numeric_axis(list(kernel_source.index))
+        if len(labels) >= 2 and all(a > b for a, b in zip(labels, labels[1:])):
+            kernel_row_order = "high_to_low"
+    kernel_array = _as_finite_grid(kernel_source, "kernel_source")
+    if not kernel_array.any():
+        raise ValueError("kernel_source must contain active weight; it is all zeros.")
+    if _SET_METRICS.intersection(selected_metrics):
+        _validate_set_grids(matrix, kernel_array)
 
     scale_variants = build_scale_variants(list(kernel_scale_axes), list(kernel_scale_factors))
 
@@ -689,7 +1080,7 @@ def run_pattern_search(
     last_variant_key: Optional[str] = None
     last_conv_raw_df: Optional[pd.DataFrame] = None
 
-    shared_bounds: Dict[str, List[float]] = {m: [np.inf, -np.inf] for m in available_metrics.keys()}
+    shared_bounds: Dict[str, List[float]] = {m: [np.inf, -np.inf] for m in selected_metrics}
     deferred_plots: List[Dict[str, object]] = []
 
     for variant in scale_variants:
@@ -703,14 +1094,22 @@ def run_pattern_search(
                 f", pitch={kernel_pitch_mode}, time={kernel_time_mode}, "
                 f"method={kernel_resize_method}, rounding={kernel_rounding}"
             )
+        if explicit_row_order or (
+            kernel_row_order is not None and scale_y != 1.0 and kernel_pitch_mode != "fixed"
+        ):
+            variant_key += f", row_order={kernel_row_order}"
         scaled_kernel = resize_kernel(
             kernel_array, scale_y, scale_x, method=kernel_resize_method,
             pitch_mode=kernel_pitch_mode, time_mode=kernel_time_mode,
-            rounding=kernel_rounding,
+            rounding=kernel_rounding, row_order=kernel_row_order,
         )
+        if not scaled_kernel.any():
+            continue
         if binarize_scaled_kernel:
             _thr = float(binarize_threshold)
             scaled_kernel = (scaled_kernel >= _thr).astype(float)
+            if not scaled_kernel.any():
+                continue
 
         if plot_scaled_kernels:
             plot_kernel(f"Scaled kernel ({variant_key})", scaled_kernel, backend=backend, cmap=mpl_cmap)
@@ -721,23 +1120,16 @@ def run_pattern_search(
             # Skip variants larger than source
             continue
 
-        metric_arrays, metric_dfs, row_positions, col_positions, pad_y, pad_x, work = compute_metrics_for_variant(
-            matrix,
-            scaled_kernel,
-            stride_y=stride_y,
-            stride_x=stride_x,
-            metrics=selected_metrics,
-            padding=padding,
+        metric_arrays, row_positions, col_positions, pad_y, pad_x, _, conv_raw = _compute_variant(
+            matrix, scaled_kernel, stride_y, stride_x, selected_metrics, padding, alpha, beta
         )
 
         row_labels = _host_axis_labels(row_labels_full, row_positions, pad_y)
         col_labels = _host_axis_labels(col_labels_full, col_positions, pad_x)
 
         for metric_key in selected_metrics:
-            metric_label = available_metrics[metric_key]['label']
-            data = metric_arrays.get(metric_key)
-            if data is None:
-                continue
+            metric_label = _METRIC_LABELS[metric_key]
+            data = metric_arrays[metric_key]
             threshold = None if plot_thresholds is None else plot_thresholds.get(metric_key)
 
             share_scale = bool(share_y_scaling) and len(scale_variants) > 1
@@ -775,19 +1167,18 @@ def run_pattern_search(
                 top_matches(metric_label, data, row_labels, col_labels, top_n_matches, threshold)
 
         # Convert metric arrays to DataFrames with labels for return
-        labeled_metric_dfs: Dict[str, pd.DataFrame] = {}
-        for k, arr in metric_arrays.items():
-            labeled_metric_dfs[k] = pd.DataFrame(arr, index=row_labels, columns=col_labels)
-
-        all_results[variant_key] = labeled_metric_dfs
+        row_index = pd.Index(row_labels, name=row_name, tupleize_cols=False)
+        col_index = pd.Index(col_labels, name=col_name, tupleize_cols=False)
+        all_results[variant_key] = {
+            name: pd.DataFrame(values, index=row_index, columns=col_index)
+            for name, values in metric_arrays.items()
+        }
         scaled_kernels[variant_key] = scaled_kernel
         last_variant_key = variant_key
 
         # Save last raw conv for convenience (same working matrix as the metrics)
-        if 'normalized_overlap' in metric_arrays:
-            windows = _sampled_windows(work, scaled_kernel.shape, stride_y, stride_x)
-            conv_raw = _window_overlap(windows, scaled_kernel)
-            last_conv_raw_df = pd.DataFrame(conv_raw, index=row_labels, columns=col_labels)
+        if "normalized_overlap" in metric_arrays:
+            last_conv_raw_df = pd.DataFrame(conv_raw, index=row_index, columns=col_index)
 
     # Deferred plots with shared color scale
     if bool(share_y_scaling) and len(scale_variants) > 1 and deferred_plots:

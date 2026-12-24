@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from numbers import Integral, Real
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -80,14 +81,11 @@ def compute_top_matches_df(
     if top_n is None or int(top_n) <= 0:
         raise ValueError("top_n must be a positive integer.")
 
-    values = pd.DataFrame(conv_df).replace([np.inf, -np.inf], np.nan)
-    flat = (
-        values.stack()
-        .dropna()
-        .reset_index()
-        .rename(columns={"level_0": "row_idx", "level_1": "col_idx", 0: "score_norm"})
-    )
-    flat = flat[np.isfinite(flat["score_norm"])]
+    conv_df = pd.DataFrame(conv_df)
+    scores = conv_df.to_numpy(dtype=float)
+    rows, cols = np.nonzero(np.isfinite(scores))
+    flat = pd.DataFrame({"row_idx": conv_df.index.take(rows), "col_idx": conv_df.columns.take(cols),
+                         "score_norm": scores[rows, cols]})
     if flat.empty:
         raise ValueError("No finite scores available in conv_df.")
 
@@ -116,6 +114,16 @@ def _midi_from_row(row_index: int, *, row_order: str, y_min: int, y_max: int) ->
     return int(y_max - idx)
 
 
+def _integer_coordinate(value, name):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite exact integer.")
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real) and np.isfinite(value) and value == int(value):
+        return int(value)
+    raise ValueError(f"{name} must be a finite exact integer.")
+
+
 def build_match_records(
     top_matches_df: pd.DataFrame,
     *,
@@ -126,24 +134,27 @@ def build_match_records(
     """
     Convert top-match grid indices into time/pitch rectangles using meta and kernel size.
     """
+    if str(meta.get("y_mode", "minmax")).lower() == "chroma":
+        raise ValueError("Chroma grids have no MIDI row coordinates for a piano roll overlay.")
     kernel = np.asarray(kernel_array, dtype=float)
     kernel_rows, kernel_cols = kernel.shape
     resolution = float(meta["resolution"])  # required in meta
     row_order = str(meta.get("row_order", "low_to_high")).lower()
     y_min = int(meta.get("y_min", 0))
     y_max = int(meta.get("y_max", y_min))
+    origin = float(meta.get("source_time_origin", 0.0))
 
     records: List[Dict[str, Any]] = []
     for rank, row in enumerate(top_matches_df.itertuples(index=False), start=1):
-        r = int(row.row_idx)
-        c = int(row.col_idx)
+        r = _integer_coordinate(row.row_idx, "row_idx")
+        c = _integer_coordinate(row.col_idx, "col_idx")
         r_end = r + kernel_rows - 1
         midi_first = _midi_from_row(r, row_order=row_order, y_min=y_min, y_max=y_max)
         midi_last = _midi_from_row(r_end, row_order=row_order, y_min=y_min, y_max=y_max)
         midi_low = min(midi_first, midi_last)
         midi_high = max(midi_first, midi_last)
-        t0 = c * resolution
-        t1 = (c + kernel_cols) * resolution
+        t0 = origin + c * resolution
+        t1 = origin + (c + kernel_cols) * resolution
         if conv_raw_df is not None:
             try:
                 score_raw = float(conv_raw_df.loc[r, c])
@@ -391,15 +402,21 @@ def overlay_top_matches_on_piano_roll(
     # Axis labels and ranges
     p.yaxis.axis_label = "Pitch (MIDI)"
 
-    y_min_overlay = min(rec["midi_low"] for rec in match_records) - 1.0
-    y_max_overlay = max(rec["midi_high"] for rec in match_records) + 1.0
-    p.y_range.start = min(p.y_range.start, y_min_overlay)
-    p.y_range.end = max(p.y_range.end, y_max_overlay)
+    def extend_range(axis, overlay_bounds, note_bounds):
+        for attr, bound, note_bound, combine in zip(
+            ("start", "end"), overlay_bounds, note_bounds, (min, max)
+        ):
+            current = getattr(axis, attr)
+            if current is None or not np.isfinite(current):
+                current = note_bound if np.isfinite(note_bound) else bound
+            setattr(axis, attr, combine(current, bound))
 
-    x_min_overlay = min(rec["time_start"] for rec in match_records)
-    x_max_overlay = max(rec["time_end"] for rec in match_records)
-    p.x_range.start = min(p.x_range.start, x_min_overlay)
-    p.x_range.end = max(p.x_range.end, x_max_overlay)
+    extend_range(p.y_range, (min(r["midi_low"] for r in match_records) - 1.0,
+                             max(r["midi_high"] for r in match_records) + 1.0),
+                 (df_notes["MIDI"].min() - 1.0, df_notes["MIDI"].max() + 1.0))
+    extend_range(p.x_range, (min(r["time_start"] for r in match_records),
+                             max(r["time_end"] for r in match_records)),
+                 (df_notes["Global Onset"].min(), (df_notes["Global Onset"] + df_notes["Duration"]).max()))
 
     if show:
         bokeh_show(p)

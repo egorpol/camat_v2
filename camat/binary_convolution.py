@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from numbers import Integral
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -12,6 +13,12 @@ from matplotlib import animation, pyplot as plt
 from matplotlib.patches import Rectangle
 
 from .pattern_search import (
+    _centered,
+    _is_binary,
+    _normalized_correlation,
+    _set_overlap_scores,
+    _validate_set_grids,
+    _validate_tversky,
     convolution_map,
     kernel_placement_starts,
     pad_for_same,
@@ -45,44 +52,55 @@ __all__ = [
 ]
 
 
-def binary_score_details(kernel: np.ndarray, window: np.ndarray) -> dict:
-    """Explain the three search metrics cell by cell for binary arrays.
+def binary_score_details(kernel: np.ndarray, window: np.ndarray, *,
+                         tversky_alpha: float = 1.0, tversky_beta: float = 0.5) -> dict:
+    """Explain the search metrics cell by cell for binary or soft [0, 1] grids.
 
     ``cross_covariance`` is CAMAT's sum of centered products, without division
     by the cell count. A constant array has zero variance; normalized cross
     correlation is reported as zero, matching the search implementation.
+    Tversky weights missing and extra occupancy by alpha and beta, respectively.
     """
     import pandas as pd
 
     kernel, window = np.asarray(kernel, dtype=float), np.asarray(window, dtype=float)
     if kernel.ndim != 2 or not kernel.size or window.shape != kernel.shape:
         raise ValueError("Provide nonempty, equally shaped 2D kernel and window arrays.")
-    if not np.isin(kernel, [0, 1]).all() or not np.isin(window, [0, 1]).all() or not kernel.any():
-        raise ValueError("Use binary arrays and a kernel with at least one active cell.")
-    k0, w0 = kernel - kernel.mean(), window - window.mean()
+    if not np.isfinite(kernel).all() or not np.isfinite(window).all():
+        raise ValueError("Kernel and window values must be finite.")
+    _validate_set_grids(window, kernel)
+    alpha, beta = _validate_tversky(tversky_alpha, tversky_beta)
+    binary = _is_binary(kernel) and _is_binary(window)
+    dtype = int if binary else float
+    k0, w0 = _centered(kernel), _centered(window)
     product = kernel * window
     kind = np.full(kernel.shape, "silent in both", dtype=object)
-    kind[(kernel == 1) & (window == 1)] = "shared"
-    kind[(kernel == 1) & (window == 0)] = "missing"
-    kind[(kernel == 0) & (window == 1)] = "extra"
+    kind[(kernel > 0) & (window > 0)] = "shared"
+    kind[(kernel > 0) & (window == 0)] = "missing"
+    kind[(kernel == 0) & (window > 0)] = "extra"
     norm_k, norm_w = float(np.linalg.norm(k0)), float(np.linalg.norm(w0))
-    covariance = float((k0 * w0).sum())
+    centered_product = k0 * w0
+    covariance = float(centered_product.sum())
+    required, active, shared = kernel.sum(), window.sum(), product.sum()
+    overlap_scores = _set_overlap_scores(("precision", "iou", "f1", "tversky"),
+                                        shared, required, active, alpha, beta)
     rows, cols = np.indices(kernel.shape)
     return {
         "cells": pd.DataFrame({
-            "row": rows.ravel(), "col": cols.ravel(), "K": kernel.ravel().astype(int),
-            "W": window.ravel().astype(int), "K × W": product.ravel().astype(int),
+            "row": rows.ravel(), "col": cols.ravel(), "K": kernel.ravel().astype(dtype),
+            "W": window.ravel().astype(dtype), "K × W": product.ravel().astype(dtype),
             "kind": kind.ravel(), "K - mean(K)": k0.ravel(), "W - mean(W)": w0.ravel(),
-            "centered product": (k0 * w0).ravel(),
+            "centered product": centered_product.ravel(),
         }),
-        "n_cells": kernel.size, "kernel_active": int(kernel.sum()), "window_active": int(window.sum()),
-        "shared": int(product.sum()), "missing": int(np.count_nonzero(kind == "missing")),
-        "extra": int(np.count_nonzero(kind == "extra")), "silent_both": int(np.count_nonzero(kind == "silent in both")),
+        "n_cells": kernel.size, "kernel_active": dtype(required), "window_active": dtype(active),
+        "shared": dtype(shared), "missing": dtype(required - shared),
+        "extra": dtype(active - shared), "silent_both": int(np.count_nonzero(kind == "silent in both")),
         "kernel_mean": float(kernel.mean()), "window_mean": float(window.mean()),
         "kernel_norm": norm_k, "window_norm": norm_w,
-        "normalized_overlap": float(product.sum() / kernel.sum()),
+        "normalized_overlap": float(shared / required) if required else 0.0,
         "cross_covariance": covariance,
-        "normalized_cross_correlation": covariance / (norm_k * norm_w) if norm_k * norm_w > 0 else 0.0,
+        "normalized_cross_correlation": float(_normalized_correlation(covariance, norm_k * norm_w)),
+        **{name: float(score) for name, score in overlap_scores.items()},
     }
 
 
@@ -676,20 +694,27 @@ def animate_sliding_window(
     padding="valid",
 ):
     """Animate the kernel walking across the host while the score map fills in."""
+    if max_frames is not None and (
+        isinstance(max_frames, bool) or not isinstance(max_frames, Integral) or max_frames < 1
+    ):
+        raise ValueError("max_frames must be a positive integer or None.")
     scores, rows, cols, _meta = convolution_map(
         M, K, stride_y=stride_y, stride_x=stride_x, normalize=True, padding=padding
     )
     placements = [(i, j, ii, jj) for ii, i in enumerate(rows) for jj, j in enumerate(cols)]
     n_all = len(placements)
+    if not n_all:
+        raise ValueError("The kernel has no valid placements to animate.")
     policy = "fully inside" if padding == "valid" else "edges allowed"
-    if max_frames is not None and n_all > int(max_frames):
-        idx = np.linspace(0, n_all - 1, int(max_frames)).astype(int)
-        placements = [placements[k] for k in idx]
+    if max_frames is not None and n_all > max_frames:
+        frame_indices = np.linspace(0, n_all - 1, max_frames, dtype=int)
+        frame_indices[-1] = n_all - 1
         print(
-            f"{policy} ({padding}): subsampled animation {len(placements)}/{n_all} placements "
+            f"{policy} ({padding}): subsampled animation {len(frame_indices)}/{n_all} placements "
             f"(max_frames={int(max_frames)}). Set that cap to None to see every top-left."
         )
     else:
+        frame_indices = range(n_all)
         print(
             f"{policy} ({padding}): {n_all} frames, one per placement "
             f"(stride=({stride_y},{stride_x}))."
@@ -730,9 +755,11 @@ def animate_sliding_window(
     fig.colorbar(im, ax=ax_s, shrink=0.85, pad=0.04)
 
     def update(frame_idx):
-        i, j, ii, jj = placements[frame_idx]
+        placement_idx = frame_indices[frame_idx]
+        i, j, ii, jj = placements[placement_idx]
         rect.set_xy((j - 0.5, i - 0.5))
-        score_img[ii, jj] = scores[ii, jj]
+        score_img[:] = np.nan
+        score_img.flat[:placement_idx + 1] = scores.flat[:placement_idx + 1]
         im.set_data(score_img)
         if padding == "same":
             host_i, host_j = i - pad_y, j - pad_x
@@ -749,7 +776,7 @@ def animate_sliding_window(
     anim = animation.FuncAnimation(
         fig,
         update,
-        frames=len(placements),
+        frames=len(frame_indices),
         interval=interval_ms,
         blit=False,
         repeat=False,

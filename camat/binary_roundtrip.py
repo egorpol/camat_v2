@@ -22,6 +22,7 @@ from .music_utils import (
     get_binary_window_provenance,
     get_binary_cell_provenance,
 )
+from .pattern_search import _metric_color_bounds, finite_bounds
 
 __all__ = [
     "make_roundtrip_example", "audit_binary_roundtrip", "compare_voice_roundtrips",
@@ -158,6 +159,12 @@ def compare_voice_roundtrips(bundle: BinaryMatrixBundle) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("scope")
 
 
+def _require_provenance(bundle):
+    provenance = bundle.meta.get("provenance")
+    if not isinstance(provenance, dict) or "active_cell_map" not in provenance:
+        raise ValueError("Provenance metadata is required; create the bundle with include_provenance=True.")
+
+
 def describe_binary_span_sources(bundle: BinaryMatrixBundle) -> pd.DataFrame:
     """Attach source counts/IDs to contiguous spans, including merged events.
 
@@ -165,6 +172,7 @@ def describe_binary_span_sources(bundle: BinaryMatrixBundle) -> pd.DataFrame:
     these are references to the original table, not reconstructed event
     identities. Requires a bundle with provenance to report source counts.
     """
+    _require_provenance(bundle)
     spans = binary_slice_to_df(bundle.matrix, bundle.meta)
     counts, identities, voices = [], [], []
     for _, span in spans.iterrows():
@@ -178,12 +186,13 @@ def describe_binary_span_sources(bundle: BinaryMatrixBundle) -> pd.DataFrame:
     return spans.assign(source_count=counts, source_xml_ids=identities, source_voices=voices)
 
 
-def plot_note_comparison(tables: Mapping[str, pd.DataFrame], *, highlighted_ids=(), fill_highlighted=False):
+def plot_note_comparison(tables: Mapping[str, pd.DataFrame], *, highlighted_ids=(), highlighted_positions=(),
+                         fill_highlighted=False):
     """Compare note events on shared musical axes; outlines preserve boundaries.
 
     Notes are colored by voice, or blue when no voice is known. Selected source
-    xml:ids receive a magenta outline, and a solid magenta fill when
-    ``fill_highlighted=True``; reconstructed notes have no source IDs.
+    xml:ids or zero-based positions within a table receive a magenta outline,
+    and a solid magenta fill when ``fill_highlighted=True``.
     """
     from matplotlib.patches import Rectangle
 
@@ -192,12 +201,13 @@ def plot_note_comparison(tables: Mapping[str, pd.DataFrame], *, highlighted_ids=
     all_notes = pd.concat(tables.values(), ignore_index=True)
     voices = list(dict.fromkeys(all_notes.get("Voice", pd.Series(dtype=str)).dropna().astype(str)))
     colors = {voice: plt.get_cmap("tab10")(i % 10) for i, voice in enumerate(voices)}
-    selected = set(highlighted_ids)
+    selected = {value for value in highlighted_ids if pd.notna(value)}
+    positions = set(highlighted_positions)
     fig, axes = plt.subplots(len(tables), 1, figsize=(12, 2.6 * len(tables)),
                              sharex=True, sharey=True, squeeze=False, constrained_layout=True)
     for ax, (label, table) in zip(axes.flat, tables.items()):
-        for _, event in table.iterrows():
-            highlight = event.get("xml_id") in selected
+        for position, event in enumerate(table.to_dict("records")):
+            highlight = position in positions or event.get("xml_id") in selected
             ax.add_patch(Rectangle(
                 (event["Global Onset"], event["MIDI"] - 0.38), event["Duration"], 0.76,
                 facecolor="#cf268c" if highlight and fill_highlighted else colors.get(str(event.get("Voice")), "#4b83b7"),
@@ -215,6 +225,38 @@ def plot_note_comparison(tables: Mapping[str, pd.DataFrame], *, highlighted_ids=
     return fig
 
 
+def _matched_note_positions(matched, notes, source):
+    ids = set(matched.get("xml_id", pd.Series(dtype=str)).dropna())
+    if notes is source:
+        missing_ids = matched["xml_id"].isna() if "xml_id" in matched else slice(None)
+        positions = set(matched.loc[missing_ids].get("source_row_position", pd.Series(dtype=int)).dropna())
+        positions.update(i for i, pointer in enumerate(notes.get("xml_id", ())) if pointer in ids)
+        return positions
+
+    fields = ("MIDI", "Global Onset", "Duration", "Voice")
+
+    def event_key(event):
+        values = (event.get(field) for field in fields)
+        return tuple(value if pd.notna(value) else None for value in values)
+
+    events = set()
+    for event in matched.to_dict("records"):
+        pos = event.get("source_row_position")
+        if pd.notna(pos) and 0 <= pos < len(source) and not all(field in event for field in fields):
+            # A bundle can limit the columns it stores in provenance.
+            event = source.iloc[int(pos)]
+            pointer = event.get("xml_id")
+            if pd.notna(pointer):
+                ids.add(pointer)
+        events.add(event_key(event))
+    positions = set()
+    for pos, event in enumerate(notes.to_dict("records")):
+        pointer = event.get("xml_id")
+        if (pointer in ids if pd.notna(pointer) else event_key(event) in events):
+            positions.add(pos)
+    return positions
+
+
 def plot_matched_source(bundle: BinaryMatrixBundle, trace: dict, *, context_notes=None, time_padding=2.0, title=None):
     """Show a source piano roll with a filled search window and matching notes.
 
@@ -228,10 +270,9 @@ def plot_matched_source(bundle: BinaryMatrixBundle, trace: dict, *, context_note
     from matplotlib.patches import Patch, Rectangle
 
     notes = bundle.source_df if context_notes is None else context_notes
-    matched = trace["matched_notes"]
-    ids = matched["xml_id"].dropna().tolist() if "xml_id" in matched else []
+    positions = _matched_note_positions(trace["matched_notes"], notes, bundle.source_df)
     fig = plot_note_comparison({title or "Source notes and selected search window": notes},
-                               highlighted_ids=ids, fill_highlighted=True)
+                               highlighted_positions=positions, fill_highlighted=True)
     ax = fig.axes[0]
     window = trace["window"]
     start, end = np.array([window.col_start, window.col_end]) * bundle.meta["resolution"]
@@ -260,7 +301,8 @@ def plot_matched_sources(bundle: BinaryMatrixBundle, traces, *, context_notes=No
 
     Pass traces in rank order from ``binary_match_sources``. Colors label both
     windows and notes; notes contributing to multiple hits are gray by default
-    and keep their full source duration. Source XML IDs identify contributors.
+    and keep their full source duration. Contributors are identified by source
+    IDs, source row positions, or exact events in an external note table.
     Chroma windows span the source register. All context notes remain visible.
     """
     from matplotlib.colors import to_rgba
@@ -277,11 +319,11 @@ def plot_matched_sources(bundle: BinaryMatrixBundle, traces, *, context_notes=No
     ax = fig.axes[0]
     membership = {}
     for rank, trace in enumerate(traces):
-        matched = trace["matched_notes"]
-        for pointer in set(matched.get("xml_id", pd.Series(dtype=str)).dropna()):
-            membership.setdefault(pointer, []).append(rank)
-    for patch, (_, event) in zip(ax.patches, notes.iterrows()):
-        ranks = membership.get(event.get("xml_id"), [])
+        positions = _matched_note_positions(trace["matched_notes"], notes, bundle.source_df)
+        for position in positions:
+            membership.setdefault(position, []).append(rank)
+    for position, patch in enumerate(ax.patches):
+        ranks = membership.get(position, [])
         if ranks:
             color = colors[ranks[0]] if len(ranks) == 1 else shared_color
             patch.set(facecolor=color, edgecolor=color, alpha=0.95, linewidth=1.5, zorder=3)
@@ -413,14 +455,15 @@ def extract_binary_kernel(bundle: BinaryMatrixBundle, start_ql: float, end_ql: f
 def rank_binary_matches(
     bundle: BinaryMatrixBundle, kernel: np.ndarray, score_map: pd.DataFrame, *,
     top_n=5, min_score=None, max_window_iou=None, exclude_time_span=None,
-    metric="normalized_overlap",
+    metric="normalized_overlap", row_coordinates: str = "raw", max_window_overlap_coef: float | None = None,
 ) -> dict:
     """Rank a labeled score map from ``run_pattern_search`` at valid placements.
 
-    Index/column labels are raw host coordinates, including when using strides.
-    Ties sort by raw row then column. ``max_window_iou`` optionally suppresses
-    windows whose rectangle intersection-over-union exceeds that value with an
-    already selected window. ``exclude_time_span=(start, end)`` excludes every
+    Columns are raw host coordinates. Use ``row_coordinates="midi"`` for MIDI
+    row labels, or the default ``"raw"`` for raw rows, including strided maps.
+    Ties sort by raw row then column. ``max_window_iou`` and
+    ``max_window_overlap_coef`` limit the intersection area divided by the union
+    or by the area of one window, respectively. ``exclude_time_span=(start, end)`` excludes every
     window overlapping that grid-time span, in any register. Filters affect the
     returned matches, while the heatmap retains all computed scores.
 
@@ -439,18 +482,34 @@ def rank_binary_matches(
         raise ValueError("min_score must be finite.")
     if max_window_iou is not None and not 0 <= max_window_iou <= 1:
         raise ValueError("max_window_iou must be within [0, 1].")
+    if max_window_overlap_coef is not None and not 0 <= max_window_overlap_coef <= 1:
+        raise ValueError("max_window_overlap_coef must be within [0, 1] or None.")
+    if row_coordinates not in ("raw", "midi"):
+        raise ValueError("row_coordinates must be 'raw' or 'midi'.")
     if exclude_time_span is not None:
         a, b = exclude_time_span
         if not np.isfinite([a, b]).all() or a >= b:
             raise ValueError("exclude_time_span needs finite start < end in grid QL.")
     if not score_map.index.is_unique or not score_map.columns.is_unique:
         raise ValueError("Score-map coordinates must be unique.")
-    frame = score_map.sort_index().sort_index(axis=1)
+    frame = score_map
+    if row_coordinates == "midi":
+        raw_rows = {label: row for row, label in enumerate(bundle.meta["row_axis_values"])}
+        if any(label not in raw_rows for label in frame.index):
+            raise ValueError("Score-map MIDI labels must be present in the host row axis.")
+        frame = frame.set_axis([raw_rows[label] for label in frame.index], axis=0)
+    elif (str(frame.index.name).lower() in {"midi", "pitch", "midi_pitch"}
+          or (len(frame.index) >= 2 and frame.index.is_monotonic_decreasing)):
+        raise ValueError('Pass row_coordinates="midi" for MIDI labels or use ascending raw host coordinates with padding=\'valid\'.')
     h, w = kernel.shape
-    rows, cols = list(frame.index), list(frame.columns)
-    for positions, limit in ((rows, bundle.matrix.shape[0] - h), (cols, bundle.matrix.shape[1] - w)):
-        if any(not np.isfinite(p) or int(p) != p or not 0 <= p <= limit for p in positions):
+    for positions, limit in ((frame.index, bundle.matrix.shape[0] - h),
+                             (frame.columns, bundle.matrix.shape[1] - w)):
+        if any(isinstance(p, (bool, np.bool_))
+               or not isinstance(p, (int, float, np.integer, np.floating))
+               or not np.isfinite(p) or int(p) != p or not 0 <= p <= limit for p in positions):
             raise ValueError("Score-map labels must be valid host coordinates; use padding='valid'.")
+    frame = frame.sort_index().sort_index(axis=1)
+    rows, cols = list(frame.index), list(frame.columns)
     scores = frame.to_numpy(dtype=float)
     resolution = bundle.meta["resolution"]
     records = []
@@ -462,10 +521,15 @@ def rank_binary_matches(
         row, col = int(rows[i]), int(cols[j])
         if exclude_time_span is not None and col * resolution < b and (col + w) * resolution > a:
             continue
-        if max_window_iou is not None:
+        if max_window_iou is not None or max_window_overlap_coef is not None:
+            window_area = h * w
             intersections = [max(0, h - abs(row - hit["row"])) * max(0, w - abs(col - hit["col"]))
                              for hit in records]
-            if any(area / (2 * h * w - area) > max_window_iou for area in intersections):
+            if max_window_iou is not None and any(area / (2 * window_area - area) > max_window_iou
+                                                  for area in intersections):
+                continue
+            if max_window_overlap_coef is not None and any(area / window_area > max_window_overlap_coef
+                                                           for area in intersections):
                 continue
         records.append({
             "score": score, "row": row, "col": col,
@@ -507,6 +571,7 @@ def binary_match_sources(bundle: BinaryMatrixBundle, kernel: np.ndarray, row: in
     """
     from .pattern_search import score_kernel_at
 
+    _require_provenance(bundle)
     kernel = np.asarray(kernel)
     row, col = int(row), int(col)
     _, _, raw, score = score_kernel_at(bundle.matrix, kernel, row, col)
@@ -547,13 +612,7 @@ def plot_binary_search_trace(bundle: BinaryMatrixBundle, kernel: np.ndarray, res
     reverse = bundle.meta["row_order"] == "high_to_low"
     metric = result.get("metric", "normalized_overlap")
     metric_label = metric.replace("_", " ").capitalize()
-    if metric == "normalized_overlap":
-        bounds = (0, 1)
-    elif metric == "normalized_cross_correlation":
-        bounds = (-1, 1)
-    else:
-        finite = np.asarray(result["scores"])[np.isfinite(result["scores"])]
-        bounds = (float(finite.min()), float(finite.max()))
+    bounds = _metric_color_bounds(metric) or finite_bounds(np.asarray(result["scores"]))
     fig, axes = plt.subplots(1, 3, figsize=(15, 3.8), gridspec_kw={"width_ratios": [1, 1.6, 1.6]},
                              constrained_layout=True)
     axes[0].imshow(kernel[::-1] if reverse else kernel, origin="lower", cmap="Greys", vmin=0, vmax=1,
