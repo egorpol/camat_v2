@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from typing import Optional, Tuple, Sequence, Mapping, Any, Union
+from itertools import groupby
+from typing import Optional, Tuple, Sequence, Mapping, Any, Union, Iterator
 
 import random
 import colorsys
 import inspect
+import math
+import re
 
+import numpy as np
 import pandas as pd
 from IPython.display import display as ipy_display  # type: ignore
 
@@ -37,20 +41,20 @@ _DEFAULT_DURATION_PALETTE = [
 ]
 
 
-def _random_contrasting_color(existing_hex: Sequence[str]) -> str:
-    """
-    Generate a random bright-ish color in HEX, trying to avoid very close
-    duplicates to the existing colors.
-    """
+def _hex_to_rgb(color: str) -> Tuple[float, float, float]:
+    from matplotlib.colors import to_rgb
 
-    def _hex_to_rgb(h: str) -> Tuple[float, float, float]:
-        h = h.lstrip('#')
-        if len(h) != 6:
-            return (0.0, 0.0, 0.0)
-        r = int(h[0:2], 16) / 255.0
-        g = int(h[2:4], 16) / 255.0
-        b = int(h[4:6], 16) / 255.0
-        return (r, g, b)
+    color = color.strip()
+    if re.fullmatch(r'[0-9a-fA-F]{6}', color):
+        color = '#' + color
+    try:
+        return to_rgb(color)
+    except ValueError:
+        return (0.0, 0.0, 0.0)
+
+
+def _random_contrasting_color(existing_hex: Sequence[str]) -> str:
+    """Generate a bright color, avoiding colors already in use."""
 
     def _dist(c1: Tuple[float, float, float], c2: Tuple[float, float, float]) -> float:
         return ((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2) ** 0.5
@@ -123,11 +127,12 @@ def _guess_labels_for_dfs(
 
     try:
         frame = inspect.currentframe()
-        caller = frame.f_back if frame is not None else None
-        if caller is not None:
+        while frame is not None and frame.f_globals.get('__name__') == __name__:
+            frame = frame.f_back
+        if frame is not None:
             id_to_index = {id(df): i for i, df in enumerate(dfs)}
 
-            for scope in (caller.f_locals, caller.f_globals):
+            for scope in (frame.f_locals, frame.f_globals):
                 for name, val in scope.items():
                     idx = id_to_index.get(id(val))
                     if idx is None:
@@ -143,6 +148,8 @@ def _guess_labels_for_dfs(
     except Exception:
         # Best-effort only; silently fall back on failure
         pass
+    finally:
+        del frame
 
     out: list[str] = []
     for i, lbl in enumerate(labels):
@@ -263,6 +270,8 @@ def _plot_multi_bar(
     `series_values[j][i]` is the value for series j at category i.
     """
     backend_opt = (backend or 'plt').strip().lower()
+    if backend_opt == 'none':
+        return None
     n_series = len(series_labels)
     colors = _normalize_color_input(bar_color, n_series, default_palette)
     x_labels = [str(c) for c in categories]
@@ -302,7 +311,7 @@ def _plot_multi_bar(
     if backend_opt == 'bokeh':
         from bokeh.plotting import figure, show
         from bokeh.io import output_notebook
-        from bokeh.models import ColumnDataSource, HoverTool
+        from bokeh.models import ColumnDataSource, HoverTool, NumeralTickFormatter
         from bokeh.transform import dodge
 
         output_notebook()
@@ -364,12 +373,15 @@ def _plot_multi_bar(
         p.xaxis.axis_label = x_label
         p.yaxis.axis_label = y_label
         p.xaxis.major_label_orientation = 1.0
+        bokeh_tick_format = _bokeh_tick_format_from_float_format(float_format)
+        if bokeh_tick_format is not None:
+            p.yaxis.formatter = NumeralTickFormatter(format=bokeh_tick_format)
         p.xgrid.grid_line_color = None
         p.y_range.start = 0
         show(p)
         return p
 
-    raise ValueError(f"Unsupported plotting backend: {backend}. Use 'plt' or 'bokeh'.")
+    raise ValueError(f"Unsupported plotting backend: {backend}. Use 'plt', 'bokeh', or 'none'.")
 
 
 # Basic pitch maps
@@ -377,8 +389,9 @@ _NOTE_TO_PC = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
 _PC_TO_NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 _LETTER_TO_INDEX = {'C': 0, 'D': 1, 'E': 2, 'F': 3, 'G': 4, 'A': 5, 'B': 6}
 
-# Accidentals rank for enharmonic ordering (supports triple)
-_ACC_RANK_MAP = {'bbb': 0, 'bb': 1, 'b': 2, '': 3, '#': 4, '##': 5, '###': 6}
+_MAX_ACCIDENTALS = 5
+_SCIENTIFIC_PITCH_NAME = re.compile(r'([A-Ga-g])([#bx♯♭𝄪𝄫♮]*)(?:\s*(-1|\+?[0-9]+))?')
+_MUSIC21_FLAT_NAME = re.compile(r'([A-Ga-g])([#bx♯♭𝄪𝄫♮-]*-)(?:\s*([0-9]+))?')
 
 
 def midi_to_name(midi_value: Optional[int]) -> Optional[str]:
@@ -396,12 +409,12 @@ def midi_to_name(midi_value: Optional[int]) -> Optional[str]:
 def _normalize_accidental_string(acc_raw: str) -> str:
     if not acc_raw:
         return ''
-    # Sum semitone shifts, support triple accidentals and glyphs
+    # Sum semitone shifts, including Unicode accidentals and music21 flats.
     shift = 0
     for ch in acc_raw:
         if ch in ['#', '♯']:
             shift += 1
-        elif ch in ['b', '♭']:
+        elif ch in ['b', '♭', '-']:
             shift -= 1
         elif ch in ['x', '𝄪']:
             shift += 2
@@ -411,11 +424,7 @@ def _normalize_accidental_string(acc_raw: str) -> str:
             shift = 0
         else:
             continue
-    # Clamp to triple range
-    if shift > 3:
-        shift = 3
-    if shift < -3:
-        shift = -3
+    shift = max(-_MAX_ACCIDENTALS, min(_MAX_ACCIDENTALS, shift))
     if shift > 0:
         return '#' * shift
     if shift < 0:
@@ -427,34 +436,22 @@ def _accidental_to_semitones(acc: str) -> int:
     if not acc:
         return 0
     if set(acc) == {'#'}:
-        return min(3, len(acc))
+        return min(_MAX_ACCIDENTALS, len(acc))
     if set(acc) == {'b'}:
-        return -min(3, len(acc))
+        return -min(_MAX_ACCIDENTALS, len(acc))
     return 0
 
 
 def parse_pitch_name(name: Optional[str]) -> Tuple[Optional[str], str, Optional[int]]:
-    if not isinstance(name, str) or len(name) == 0:
+    """Parse a pitch spelling, reserving a lone `-1` suffix for octave −1."""
+    if not isinstance(name, str):
         return (None, '', None)
-    s = name.strip()
-    if not s:
+    pitch = name.strip()
+    match = _SCIENTIFIC_PITCH_NAME.fullmatch(pitch) or _MUSIC21_FLAT_NAME.fullmatch(pitch)
+    if match is None:
         return (None, '', None)
-    letter = s[0].upper()
-    if letter not in _LETTER_TO_INDEX:
-        return (None, '', None)
-    idx = 1
-    acc_raw = ''
-    while idx < len(s) and s[idx] in ['#', 'b', 'x', '♯', '♭', '𝄪', '𝄫', '♮']:
-        acc_raw += s[idx]
-        idx += 1
-    acc = _normalize_accidental_string(acc_raw)
-    octave = None
-    if idx < len(s):
-        try:
-            octave = int(s[idx:])
-        except Exception:
-            octave = None
-    return (letter, acc, octave)
+    letter, accidental, octave = match.groups()
+    return (letter.upper(), _normalize_accidental_string(accidental), int(octave) if octave is not None else None)
 
 
 def name_to_midi(name: Optional[str]) -> Optional[int]:
@@ -508,9 +505,10 @@ def build_pitch_counts(
     normalize: bool = False,
 ) -> Tuple[pd.DataFrame, str]:
     series, display_col = _display_series_from_axis(df, axis_option)
+    series = series[~series.map(lambda value: isinstance(value, str) and not value.strip()).astype(bool)]
     counts_df = (
         pd.DataFrame({display_col: series})
-        .groupby(display_col, dropna=False)
+        .groupby(display_col, dropna=True, observed=True)
         .size()
         .rename('count')
         .reset_index()
@@ -531,14 +529,11 @@ def _to_midi_for_sort(display_col: str, val) -> Optional[int]:
             return int(val)
         except Exception:
             return None
-    midi_val = name_to_midi(val)
-    if midi_val is not None:
-        return midi_val
-
-    letter, acc, _ = parse_pitch_name(str(val) if val is not None else None)
+    letter, acc, octave = parse_pitch_name(str(val) if val is not None else None)
     if letter is None:
         return None
-    return (_NOTE_TO_PC[letter] + _accidental_to_semitones(acc)) % 12
+    pitch_class = _NOTE_TO_PC[letter] + _accidental_to_semitones(acc)
+    return pitch_class % 12 if octave is None else (octave + 1) * 12 + pitch_class
 
 
 def sort_pitch_counts(counts_df: pd.DataFrame, display_col: str, order_option: str) -> pd.DataFrame:
@@ -561,7 +556,7 @@ def sort_pitch_counts(counts_df: pd.DataFrame, display_col: str, order_option: s
     def acc_rank_of(v):
         nm = midi_to_name(v) if display_col == 'MIDI' else (str(v) if isinstance(v, str) else None)
         _, acc, _ = parse_pitch_name(nm) if nm is not None else (None, '', None)
-        return _ACC_RANK_MAP.get(acc, 3)
+        return _accidental_to_semitones(acc)
 
     def enh_octave_of(v):
         # Use the written octave in the name, ignoring semitone shifts from accidentals
@@ -569,34 +564,20 @@ def sort_pitch_counts(counts_df: pd.DataFrame, display_col: str, order_option: s
         _, _, octv = parse_pitch_name(nm) if nm is not None else (None, '', None)
         return octv
 
-    # Work on a copy so we don't mutate caller data unexpectedly
-    df = counts_df.copy()
-
-    if order_opt in ['midi', 'pitch real', 'pitch', 'real']:
-        df['sort_midi'] = df[display_col].map(lambda v: _to_midi_for_sort(display_col, v))
-        df = df.sort_values(['sort_midi', display_col], na_position='last', kind='mergesort')
-    elif order_opt in ['pitch by octave', 'pitch octave', 'octave pitch', 'pitch by octave real', 'octave real']:
-        df['sort_oct'] = df[display_col].map(oct_of)
-        df['sort_pc'] = df[display_col].map(pc_of)
-        df = df.sort_values(['sort_oct', 'sort_pc', display_col], na_position='last', kind='mergesort')
+    values = counts_df[display_col]
+    if order_opt in ['pitch by octave', 'pitch octave', 'octave pitch', 'pitch by octave real', 'octave real']:
+        keys = [values.map(oct_of), values.map(pc_of)]
     elif order_opt in ['pitch by octave enharmonic', 'octave enharmonic', 'octave name']:
-        df['sort_oct_enh'] = df[display_col].map(enh_octave_of)
-        df['sort_letter'] = df[display_col].map(letter_index_of)
-        df['sort_acc'] = df[display_col].map(acc_rank_of)
-        df = df.sort_values(['sort_oct_enh', 'sort_letter', 'sort_acc', display_col], na_position='last', kind='mergesort')
-    elif order_opt in ['pitch by name', 'pitch enharmonic', 'enharmonic', 'enharmonic pitch', 'pitch enharmonic']:
-        df['sort_letter'] = df[display_col].map(letter_index_of)
-        df['sort_acc'] = df[display_col].map(acc_rank_of)
-        df = df.sort_values(['sort_letter', 'sort_acc', display_col], na_position='last', kind='mergesort')
+        keys = [values.map(enh_octave_of), values.map(letter_index_of), values.map(acc_rank_of)]
+    elif order_opt in ['pitch by name', 'pitch enharmonic', 'enharmonic', 'enharmonic pitch']:
+        keys = [values.map(letter_index_of), values.map(acc_rank_of), values.map(enh_octave_of)]
     else:
-        # Default to MIDI order
-        df['sort_midi'] = df[display_col].map(lambda v: _to_midi_for_sort(display_col, v))
-        df = df.sort_values(['sort_midi', display_col], na_position='last', kind='mergesort')
+        keys = [values.map(lambda v: _to_midi_for_sort(display_col, v))]
 
-    # Remove helper columns from the final DataFrame that is returned to callers.
-    # User request: hide 'sort_letter' and 'sort_acc' from the final df.
-    df = df.drop(columns=['sort_letter', 'sort_acc'], errors='ignore')
-    return df
+    # Sort a separate key table to preserve every input column and duplicate index.
+    sort_keys = pd.concat([*keys, values], axis=1, ignore_index=True).reset_index(drop=True)
+    order = sort_keys.sort_values(list(sort_keys.columns), na_position='last', kind='mergesort').index
+    return counts_df.iloc[order].reset_index(drop=True)
 
 
 def plot_pitch_distribution(
@@ -612,6 +593,8 @@ def plot_pitch_distribution(
     float_format: Optional[str] = None,
 ):
     backend_opt = (backend or 'plt').strip().lower()
+    if backend_opt == 'none':
+        return None
     x_labels = counts_df[display_col].astype(str).tolist()
     y_values = counts_df['count'].tolist()
 
@@ -636,7 +619,7 @@ def plot_pitch_distribution(
     if backend_opt == 'bokeh':
         from bokeh.plotting import figure, show
         from bokeh.io import output_notebook
-        from bokeh.models import ColumnDataSource, HoverTool
+        from bokeh.models import ColumnDataSource, HoverTool, NumeralTickFormatter
 
         output_notebook()
         source_data = dict(x=x_labels, count=y_values)
@@ -657,7 +640,7 @@ def plot_pitch_distribution(
             p.add_tools(
                 HoverTool(
                     tooltips=[
-                        ("Pitch", "@x"),
+                        (display_col, "@x"),
                         (
                             y_label,
                             '@count_display'
@@ -668,13 +651,17 @@ def plot_pitch_distribution(
                 )
             )
         p.xaxis.axis_label = display_col
+        p.xaxis.major_label_orientation = 1.0
         p.yaxis.axis_label = y_label
+        bokeh_tick_format = _bokeh_tick_format_from_float_format(float_format)
+        if bokeh_tick_format is not None:
+            p.yaxis.formatter = NumeralTickFormatter(format=bokeh_tick_format)
         p.xgrid.grid_line_color = None
         p.y_range.start = 0
         show(p)
         return p
 
-    raise ValueError(f"Unsupported plotting backend: {backend}. Use 'plt' or 'bokeh'.")
+    raise ValueError(f"Unsupported plotting backend: {backend}. Use 'plt', 'bokeh', or 'none'.")
 
 
 def display_pitch_distribution(
@@ -703,7 +690,7 @@ def display_pitch_distribution(
         Which pitch representation to use on X axis (e.g., 'midi', 'pitch real', 'pitch enharmonic').
     order_axis_by : str
         How to order the X axis (e.g., 'midi', 'pitch by octave', 'pitch enharmonic').
-    backend : {'plt', 'bokeh'}
+    backend : {'plt', 'bokeh', 'none'}
         Plotting backend.
     plot_width : int
         Plot width in pixels.
@@ -724,7 +711,7 @@ def display_pitch_distribution(
     -------
     pandas.DataFrame
         - Single-source call: the sorted counts DataFrame with columns
-          [display_col, 'count'] (plus sort helper columns). When
+          [display_col, 'count']. When
           `normalize=True`, `count` contains proportions and `count_raw`
           stores the original counts.
         - Multi-source call: a dict mapping source label -> corresponding
@@ -1006,7 +993,7 @@ def display_pitch_class_distributions(
     order_axis_by : str or None
         Sort order for pitch-class categories. If omitted, a default is chosen
         from `pitch_axis`.
-    backend : {'plt', 'bokeh'}
+    backend : {'plt', 'bokeh', 'none'}
         Plotting backend for the bar charts.
     plot_width, plot_height : int
         Plot dimensions in pixels.
@@ -1068,8 +1055,9 @@ def display_pitch_class_distributions(
             any_done = True
             print(f"=== {_pitch_class_distribution_title('Real', bool(normalize))} ===")
             if show_table:
-                table_real = counts_real.copy()
-                if normalize and 'count_raw' in table_real.columns:
+                columns = [label_real, 'count_raw', 'count'] if normalize else [label_real, 'count']
+                table_real = counts_real[columns]
+                if normalize:
                     table_real = table_real.rename(columns={'count': 'share'})
                 table_real = _format_table_for_display(table_real, float_format)
                 try:
@@ -1102,8 +1090,9 @@ def display_pitch_class_distributions(
             any_done = True
             print(f"=== {_pitch_class_distribution_title('Enharmonic / Written', bool(normalize))} ===")
             if show_table:
-                table_enh = counts_enh.copy()
-                if normalize and 'count_raw' in table_enh.columns:
+                columns = [label_enh, 'count_raw', 'count'] if normalize else [label_enh, 'count']
+                table_enh = counts_enh[columns]
+                if normalize:
                     table_enh = table_enh.rename(columns={'count': 'share'})
                 table_enh = _format_table_for_display(table_enh, float_format)
                 try:
@@ -1192,8 +1181,9 @@ def display_pitch_class_distributions(
                 if lbl not in real_counts_by_label:
                     continue
                 print(f"=== {_pitch_class_distribution_title('Real', bool(normalize))} - {lbl} ===")
-                table_real = real_counts_by_label[lbl].copy()
-                if normalize and 'count_raw' in table_real.columns:
+                columns = [label_real_main, 'count_raw', 'count'] if normalize else [label_real_main, 'count']
+                table_real = real_counts_by_label[lbl][columns]
+                if normalize:
                     table_real = table_real.rename(columns={'count': 'share'})
                 table_real = _format_table_for_display(table_real, float_format)
                 try:
@@ -1241,8 +1231,9 @@ def display_pitch_class_distributions(
                 if lbl not in enh_counts_by_label:
                     continue
                 print(f"=== {_pitch_class_distribution_title('Enharmonic / Written', bool(normalize))} - {lbl} ===")
-                table_enh = enh_counts_by_label[lbl].copy()
-                if normalize and 'count_raw' in table_enh.columns:
+                columns = [label_enh_main, 'count_raw', 'count'] if normalize else [label_enh_main, 'count']
+                table_enh = enh_counts_by_label[lbl][columns]
+                if normalize:
                     table_enh = table_enh.rename(columns={'count': 'share'})
                 table_enh = _format_table_for_display(table_enh, float_format)
                 try:
@@ -1293,6 +1284,24 @@ def display_pitch_class_distributions(
     }
 
 
+def _first_existing_column(df: pd.DataFrame, candidates: Sequence[str]) -> Optional[str]:
+    for col in candidates:
+        if col in df.columns:
+            return col
+    return None
+
+
+_SEQUENTIAL_DURATION_COLUMNS = ("Logical Duration", "Duration", "duration")
+
+
+def _first_valid_duration_column(df: pd.DataFrame, candidates: Sequence[str]) -> Optional[str]:
+    existing = [col for col in candidates if col in df.columns]
+    for col in existing:
+        if np.isfinite(pd.to_numeric(df[col], errors="coerce")).any():
+            return col
+    return existing[0] if existing else None
+
+
 def build_duration_counts(
     df: pd.DataFrame,
     drop_zero: bool = True,
@@ -1300,29 +1309,29 @@ def build_duration_counts(
     normalize: bool = False,
     duration_column: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, str]:
-    # Use an explicitly selected duration concept, or retain legacy detection.
+    """Count finite non-negative durations, preferring logical tied-note lengths."""
     duration_col = duration_column
     if duration_col is not None and duration_col not in df.columns:
         raise ValueError(f"Duration column {duration_col!r} is not present in the DataFrame.")
     if duration_col is None:
-        for candidate in ['Duration', 'duration', 'durations', 'Durations']:
-            if candidate in df.columns:
-                duration_col = candidate
-                break
-    
+        metric_col = _first_existing_column(df, ('Duration', 'duration', 'durations', 'Durations'))
+        duration_col = metric_col
+        if 'Logical Duration' in df.columns:
+            logical = pd.to_numeric(df['Logical Duration'], errors='coerce')
+            if metric_col is None or np.isfinite(logical).any():
+                duration_col = 'Logical Duration'
     if duration_col is None:
-        raise ValueError("No duration column found. Checked: 'Duration', 'duration', 'durations', 'Durations'.")
+        raise ValueError(
+            "No duration column found. Checked: 'Logical Duration', 'Duration', 'duration', 'durations', 'Durations'."
+        )
 
-    ser = df[duration_col].copy()
-    # Coerce to numeric where possible
-    ser = pd.to_numeric(ser, errors='coerce')
-    ser = ser.dropna()
-    
-    if drop_zero:
-        ser = ser[ser != 0]
-    
+    ser = pd.to_numeric(df[duration_col], errors='coerce')
+    ser = ser[np.isfinite(ser) & (ser >= 0)]
     if round_decimals is not None:
         ser = ser.round(round_decimals)
+    ser = ser.mask(ser == 0, 0.0)
+    if drop_zero:
+        ser = ser[ser != 0]
 
     # Aggregate and sort by numeric value (ascending)
     counts = ser.value_counts().sort_index()
@@ -1354,6 +1363,8 @@ def plot_duration_distribution(
     float_format: Optional[str] = None,
 ):
     backend_opt = (backend or 'plt').strip().lower()
+    if backend_opt == 'none':
+        return None
     x_labels = counts_df[display_col].astype(str).tolist()
     y_values = counts_df['count'].tolist()
 
@@ -1378,7 +1389,7 @@ def plot_duration_distribution(
     if backend_opt == 'bokeh':
         from bokeh.plotting import figure, show
         from bokeh.io import output_notebook
-        from bokeh.models import ColumnDataSource, HoverTool
+        from bokeh.models import ColumnDataSource, HoverTool, NumeralTickFormatter
         output_notebook()
 
         source_data = dict(x=x_labels, count=y_values)
@@ -1411,13 +1422,17 @@ def plot_duration_distribution(
              )
         
         p.xaxis.axis_label = display_col
+        p.xaxis.major_label_orientation = 1.0
         p.yaxis.axis_label = y_label
+        bokeh_tick_format = _bokeh_tick_format_from_float_format(float_format)
+        if bokeh_tick_format is not None:
+            p.yaxis.formatter = NumeralTickFormatter(format=bokeh_tick_format)
         p.xgrid.grid_line_color = None
         p.y_range.start = 0
         show(p)
         return p
 
-    raise ValueError(f"Unsupported plotting backend: {backend}. Use 'plt' or 'bokeh'.")
+    raise ValueError(f"Unsupported plotting backend: {backend}. Use 'plt', 'bokeh', or 'none'.")
 
 
 def display_duration_distribution(
@@ -1447,7 +1462,7 @@ def display_duration_distribution(
         Whether to exclude 0.0 durations.
     round_decimals : int or None
         Number of decimals to round durations to.
-    backend : {'plt', 'bokeh'}
+    backend : {'plt', 'bokeh', 'none'}
         Plotting backend.
     plot_width : int
         Plot width in pixels.
@@ -1464,8 +1479,8 @@ def display_duration_distribution(
         Optional Python-style float format for displayed values, e.g. '.3f'.
         Shorthand like '3f' is also accepted and treated as '.3f'.
     duration_column : str or None
-        Explicit duration concept to analyze, for example ``'Duration'`` for
-        metric segments or ``'Logical Duration'`` for tied logical notes.
+        Duration concept to analyze. The default prefers ``'Logical Duration'``
+        for full tied notes. Use ``'Duration'`` for metric segments.
 
     Returns
     -------
@@ -1625,47 +1640,30 @@ def extract_selected_xml_ids(selection: Optional[pd.DataFrame]) -> list[str]:
 # Note selection + piano-roll helper (for interactive notebook usage)
 # --------------------------------------------------------------------
 
-def _parse_pitch_bound_for_filter(val):
-    """
-    Convert a single bound (name, MIDI number, or numeric string) to MIDI int or None.
-    """
-    if val is None:
+def _parse_pitch_bound_for_filter(value: Any) -> Optional[int]:
+    """Convert a pitch name or numeric bound to MIDI."""
+    if isinstance(value, (bool, np.bool_)) or not pd.api.types.is_scalar(value) or pd.isna(value):
         return None
-    if isinstance(val, (int, float)):
-        return int(val)
-    s = str(val).strip()
-    if not s:
-        return None
-    # Try numeric first
     try:
-        return int(float(s))
-    except Exception:
-        pass
-    # Fallback to pitch name like "g3"
-    try:
-        return name_to_midi(s)
-    except Exception:
-        return None
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return name_to_midi(value)
+    return int(numeric) if math.isfinite(numeric) else None
 
 
-def _parse_pitch_range_for_filter(spec):
-    """
-    Accept tuple/list of 2 values or a string like "g3-g5" / "60-72"; return (lo, hi) in MIDI or None.
-    """
-    if not spec:
-        return None
-    # Tuple/list form
+def _parse_pitch_range_for_filter(spec: Any) -> Optional[Tuple[int, int]]:
+    """Parse two MIDI or pitch-name bounds, including hyphens within a pitch name."""
     if isinstance(spec, (tuple, list)) and len(spec) == 2:
-        lo = _parse_pitch_bound_for_filter(spec[0])
-        hi = _parse_pitch_bound_for_filter(spec[1])
-        return (lo, hi) if (lo is not None and hi is not None) else None
-    # String form: "low-high"
-    if isinstance(spec, str):
-        parts = spec.split("-")
-        if len(parts) == 2:
-            lo = _parse_pitch_bound_for_filter(parts[0])
-            hi = _parse_pitch_bound_for_filter(parts[1])
-            return (lo, hi) if (lo is not None and hi is not None) else None
+        splits = [spec]
+    elif isinstance(spec, str):
+        splits = [(spec[:i], spec[i + 1:]) for i, char in enumerate(spec) if char == '-']
+    else:
+        return None
+    for low, high in splits:
+        lo = _parse_pitch_bound_for_filter(low)
+        hi = _parse_pitch_bound_for_filter(high)
+        if lo is not None and hi is not None:
+            return lo, hi
     return None
 
 
@@ -1722,7 +1720,7 @@ def display_filtered_piano_roll(
     plot_parsed_barlines_with_voice_coloring : bool
         If True, pass parsed barline events to `draw_piano_roll` and color them
         according to their Voice labels.
-    plotting_backend : {'plt', 'bokeh'}
+    plotting_backend : {'plt', 'bokeh', 'none'}
         Backend for `draw_piano_roll`.
     plot_width, plot_height : int, optional
         Plot dimensions passed through to `draw_piano_roll`.
@@ -1757,10 +1755,11 @@ def display_filtered_piano_roll(
     if measure_range is not None:
         m_lo, m_hi = measure_range
         if 'Measure' in selection.columns:
-            selection = selection[
-                (selection['Measure'] >= m_lo) &
-                (selection['Measure'] <= m_hi)
-            ]
+            labels = selection['Measure']
+            numeric = pd.to_numeric(labels, errors='coerce')
+            leading_integer = labels.astype('string').str.extract(r'^\s*([+-]?[0-9]+)', expand=False)
+            numeric = numeric.fillna(pd.to_numeric(leading_integer, errors='coerce'))
+            selection = selection[numeric.between(m_lo, m_hi)]
         print(f"Filtered by Measure [{m_lo}, {m_hi}]: {len(selection)} rows")
 
     # 2. Onset filter
@@ -1812,6 +1811,10 @@ def display_filtered_piano_roll(
                 max_rows = int(display_max_rows) if display_max_rows is not None else 10
                 ipy_display(selection.head(max_rows))
 
+    backend = (plotting_backend or 'plt').strip().lower()
+    if backend == 'none':
+        return selection
+
     # 6. Determine plot window
     if onset_range is not None:
         plot_start, plot_end = onset_range
@@ -1830,7 +1833,7 @@ def display_filtered_piano_roll(
     elif results is not None:
         try:
             res_idx = next(
-                (i for i, item in enumerate(results) if item.get('df') is source_df),
+                (i for i, item in enumerate(results) if item.get('df') is source_df or item.get('df_pitch') is source_df),
                 None,
             )
             if res_idx is not None:
@@ -1900,7 +1903,7 @@ def display_filtered_piano_roll(
             parsed_offsets = [
                 float(x)
                 for x in pd.unique(visible_events_df['Global Onset'])
-                if np.isfinite(float(x))
+                if math.isfinite(float(x))
             ]
             if parsed_offsets:
                 visible_measure_offsets = sorted({round(x, 6) for x in parsed_offsets})
@@ -1908,8 +1911,7 @@ def display_filtered_piano_roll(
             pass
 
     # 9. Plot
-    backend = (plotting_backend or 'plt').strip().lower()
-    voice_color_order: Optional[List[str]] = None
+    voice_color_order: Optional[list[str]] = None
     if bool(colorize_voices) and bool(preserve_voice_color_mapping) and 'Voice' in source_df.columns:
         try:
             voice_color_order = [
@@ -1943,60 +1945,65 @@ def _summarize_monophony_segments(
     *,
     onset_col: str,
     duration_col: str,
+    overlap_tolerance: float = 1e-5,
+    allow_grace_groups: bool = True,
 ) -> dict[str, Any]:
-    eps = 1e-12
-    check = notes.copy()
-    check["_start"] = pd.to_numeric(check[onset_col], errors="coerce")
-    check["_dur"] = pd.to_numeric(check[duration_col], errors="coerce")
-    check["_end"] = check["_start"] + check["_dur"]
-    check = check[
-        check["_start"].notnull()
-        & check["_end"].notnull()
-        & (check["_end"] > check["_start"] + eps)
-    ].copy()
-
-    if check.empty:
-        return {
-            "note_count": 0,
-            "valid_note_count": 0,
-            "is_monophonic": True,
-            "max_polyphony": 0,
-            "num_overlap_spans": 0,
-            "first_overlap": None,
-        }
-
-    events: list[tuple[float, int]] = []
-    for row in check[["_start", "_end"]].itertuples(index=False):
-        events.append((float(row[0]), 0))
-        events.append((float(row[1]), 1))
-    events.sort(key=lambda item: (item[0], item[1]))
-
-    active_count = 0
-    max_polyphony = 0
+    tol = overlap_tolerance
+    starts = pd.to_numeric(notes[onset_col], errors="coerce").to_numpy(dtype=float)
+    durations = pd.to_numeric(notes[duration_col], errors="coerce").to_numpy(dtype=float)
+    ends = starts + durations
+    valid = np.isfinite(starts) & np.isfinite(durations) & np.isfinite(ends) & (durations >= 0)
+    max_polyphony = int(valid.any())
     num_overlap_spans = 0
     first_overlap: Optional[dict[str, Any]] = None
-    last_t: Optional[float] = None
 
-    for t, kind in events:
-        if last_t is not None and t > last_t + eps:
-            max_polyphony = max(max_polyphony, active_count)
-            if active_count > 1:
-                num_overlap_spans += 1
-                if first_overlap is None:
-                    first_overlap = {
-                        "start": last_t,
-                        "end": t,
-                        "active_count": active_count,
-                    }
-        if kind == 0:
-            active_count += 1
-        else:
-            active_count = max(0, active_count - 1)
-        last_t = t
+    def record_overlap(start: float, end: float, count: int) -> None:
+        nonlocal max_polyphony, num_overlap_spans, first_overlap
+        max_polyphony = max(max_polyphony, count)
+        if count > 1:
+            num_overlap_spans += 1
+            if first_overlap is None or start < first_overlap["start"]:
+                first_overlap = {"start": start, "end": end, "active_count": count}
+
+    sounding = valid & (ends > starts)
+    events = [(t, 1) for t in starts[sounding]] + [(t, -1) for t in ends[sounding]]
+    active_count = 0
+    overlap_start: Optional[float] = None
+    overlap_peak = 0
+    # Apply all changes at a timestamp together to preserve a continuous
+    # overlap when one active note ends exactly as another starts.
+    for t, changes in groupby(sorted(events), key=lambda event: event[0]):
+        active_count += sum(change for _, change in changes)
+        if active_count > 1:
+            if overlap_start is None:
+                overlap_start = float(t)
+            overlap_peak = max(overlap_peak, active_count)
+        elif overlap_start is not None:
+            if t - overlap_start > tol:
+                record_overlap(overlap_start, float(t), overlap_peak)
+            overlap_start = None
+            overlap_peak = 0
+
+    # For instantaneous notes, count nearby grace onsets and sounds whose
+    # interior still contains the grace onset after both boundaries are trimmed.
+    grace = np.sort(starts[valid & (durations == 0)])
+    interior = valid & (starts + tol < ends - tol)
+    interior_starts = np.sort(starts[interior] + tol)
+    interior_ends = np.sort(ends[interior] - tol)
+    grace_starts, grace_indices = np.unique(grace, return_index=True)
+    nearby = 1 if allow_grace_groups else (
+        np.searchsorted(grace, grace_starts + tol, side="right") - grace_indices
+    )
+    sustaining = (
+        np.searchsorted(interior_starts, grace_starts, side="left")
+        - np.searchsorted(interior_ends, grace_starts, side="right")
+    )
+    for t, count in zip(grace_starts, nearby + sustaining):
+        record_overlap(float(t), float(t), int(count))
 
     return {
         "note_count": int(len(notes)),
-        "valid_note_count": int(len(check)),
+        "valid_note_count": int(valid.sum()),
         "is_monophonic": num_overlap_spans == 0,
         "max_polyphony": max_polyphony,
         "num_overlap_spans": num_overlap_spans,
@@ -2004,15 +2011,24 @@ def _summarize_monophony_segments(
     }
 
 
+def _validate_sequential_onset(notes: pd.DataFrame, onset_col: str) -> None:
+    if onset_col in ("Local Onset", "local_onset"):
+        measure_col = _first_existing_column(notes, ("Measure", "measure"))
+        if measure_col is not None and notes[measure_col].nunique() > 1:
+            raise ValueError(f"{onset_col!r} is measure-relative. Use a global onset column for multiple measures.")
+
+
 def check_monophonic_input(
     notes: pd.DataFrame,
     *,
     label: str = "selection",
     onset_candidates: Sequence[str] = ("Global Onset", "Onset", "global_onset", "Local Onset", "local_onset"),
-    duration_candidates: Sequence[str] = ("Duration", "duration"),
+    duration_candidates: Sequence[str] = _SEQUENTIAL_DURATION_COLUMNS,
     voice_candidates: Sequence[str] = ("Voice", "voice"),
     by_voice: bool = True,
     raise_on_polyphony: bool = False,
+    overlap_tolerance: float = 1e-5,
+    allow_grace_groups: bool = True,
 ) -> Mapping[str, Any]:
     """
     Check whether the analyzed note stream is monophonic.
@@ -2022,9 +2038,14 @@ def check_monophonic_input(
     overlap in time while still enforcing monophony within each individual
     melodic stream.
 
-    Returns a summary dict with per-group diagnostics. If
+    `overlap_tolerance` is measured in quarter lengths. Set
+    `allow_grace_groups=False` to count zero-duration notes within that
+    tolerance of one another as simultaneous. Zero-duration notes inside a
+    sustained note are always checked. Returns per-group diagnostics. If
     `raise_on_polyphony=True`, a `ValueError` is raised when overlap is found.
     """
+    if not math.isfinite(overlap_tolerance) or overlap_tolerance < 0:
+        raise ValueError("overlap_tolerance must be finite and non-negative.")
     if notes is None or len(notes) == 0:
         return {
             "label": label,
@@ -2041,31 +2062,19 @@ def check_monophonic_input(
             "groups": [],
         }
 
-    onset_col = None
-    for c in onset_candidates:
-        if c in notes.columns:
-            onset_col = c
-            break
+    onset_col = _first_existing_column(notes, onset_candidates)
     if onset_col is None:
         raise ValueError(f"Could not find an onset column. Tried: {list(onset_candidates)}")
+    _validate_sequential_onset(notes, onset_col)
 
-    duration_col = None
-    for c in duration_candidates:
-        if c in notes.columns:
-            duration_col = c
-            break
+    duration_col = _first_valid_duration_column(notes, duration_candidates)
     if duration_col is None:
         raise ValueError(f"Could not find a duration column. Tried: {list(duration_candidates)}")
 
-    voice_col = None
-    for c in voice_candidates:
-        if c in notes.columns:
-            voice_col = c
-            break
-
+    voice_col = _first_existing_column(notes, voice_candidates)
     use_voice_groups = bool(by_voice and voice_col is not None)
     if use_voice_groups:
-        grouped_iter = list(notes.groupby(voice_col, dropna=False))
+        grouped_iter = notes.groupby(voice_col, dropna=False, observed=True)
     else:
         grouped_iter = [(None, notes)]
 
@@ -2080,6 +2089,8 @@ def check_monophonic_input(
             group_df,
             onset_col=onset_col,
             duration_col=duration_col,
+            overlap_tolerance=overlap_tolerance,
+            allow_grace_groups=allow_grace_groups,
         )
         group_summary = {
             "group": group_name,
@@ -2125,16 +2136,120 @@ def check_monophonic_input(
     return result
 
 
+def _prepare_sequential_notes(
+    notes: pd.DataFrame,
+    *,
+    label: str,
+    onset_candidates: Sequence[str],
+    duration_candidates: Sequence[str],
+    midi_candidates: Sequence[str],
+    voice_candidates: Sequence[str],
+    by_voice: bool,
+    require_monophonic: bool,
+    include_grace_notes: bool,
+    drop_tied_continuations: bool,
+    break_on_rest: bool,
+    max_gap: Optional[float],
+    overlap_tolerance: float,
+) -> Tuple[Optional[pd.DataFrame], Optional[str], Optional[float]]:
+    onset_col = _first_existing_column(notes, onset_candidates)
+    midi_col = _first_existing_column(notes, midi_candidates)
+    if onset_col is None or midi_col is None:
+        raise ValueError("Need onset and MIDI columns for sequential analysis.")
+    _validate_sequential_onset(notes, onset_col)
+
+    duration_col = _first_valid_duration_column(notes, duration_candidates)
+    voice_col = _first_existing_column(notes, voice_candidates) if by_voice else None
+    if not math.isfinite(overlap_tolerance) or overlap_tolerance < 0:
+        raise ValueError("overlap_tolerance must be finite and non-negative.")
+    if max_gap is not None and (not math.isfinite(max_gap) or max_gap < 0):
+        raise ValueError("max_gap must be finite and non-negative.")
+    gap_limit = 0.0 if max_gap is None and break_on_rest else max_gap
+    if gap_limit is not None and duration_col is None:
+        raise ValueError("break_on_rest and max_gap require a duration column.")
+
+    work = notes.copy()
+    work["_orig_pos"] = np.arange(len(work))
+    work["_onset"] = pd.to_numeric(work[onset_col], errors="coerce")
+    work["_midi"] = pd.to_numeric(work[midi_col], errors="coerce")
+    valid = np.isfinite(work["_onset"]) & np.isfinite(work["_midi"])
+    if not valid.any():
+        return None, voice_col, gap_limit
+    work = work.loc[valid].copy()
+
+    if require_monophonic:
+        if duration_col is None:
+            raise ValueError(
+                "Could not verify monophony safely because no duration column was found. "
+                f"Tried: {list(duration_candidates)}"
+            )
+        check_monophonic_input(
+            work,
+            label=label,
+            onset_candidates=(onset_col,),
+            duration_candidates=(duration_col,),
+            voice_candidates=(voice_col,) if voice_col is not None else (),
+            by_voice=by_voice,
+            raise_on_polyphony=True,
+            overlap_tolerance=overlap_tolerance,
+        )
+    is_grace = pd.Series(False, index=work.index)
+    if "grace" in work.columns:
+        is_grace = work["grace"].eq(True).fillna(False)
+    if duration_col is not None:
+        duration = pd.to_numeric(work[duration_col], errors="coerce")
+        is_grace |= duration.le(0).fillna(False)
+        work["_end"] = work["_onset"] + duration.where(np.isfinite(duration))
+    work["_is_not_grace"] = (~is_grace).astype(int)
+    if not include_grace_notes:
+        work = work.loc[~is_grace]
+    if drop_tied_continuations and "tied" in work.columns:
+        tied = work["tied"].astype("string").str.strip().str.lower()
+        work = work.loc[~tied.isin(_TIED_CONTINUATIONS)]
+    return work, voice_col, gap_limit
+
+
+_TIED_CONTINUATIONS = frozenset({"stop", "both", "continue", "middle", "medial", "terminal", "m", "t"})
+
+
+def _sequential_note_pairs(
+    notes: pd.DataFrame,
+    *,
+    voice_col: Optional[str],
+    gap_limit: Optional[float],
+    overlap_tolerance: float,
+) -> Tuple[list[float], list[float]]:
+    groups = notes.groupby(voice_col, dropna=False, observed=True) if voice_col is not None else [(None, notes)]
+    previous: list[float] = []
+    following: list[float] = []
+    for _, group in groups:
+        if len(group) < 2:
+            continue
+        ordered = group.sort_values(["_onset", "_is_not_grace", "_orig_pos"], kind="mergesort")
+        pairs = ordered.assign(_prev_midi=ordered["_midi"].shift()).iloc[1:]
+        if gap_limit is not None:
+            gaps = ordered["_onset"] - ordered["_end"].shift()
+            pairs = pairs.loc[~gaps.iloc[1:].gt(gap_limit + overlap_tolerance).fillna(False)]
+        previous.extend(pairs["_prev_midi"].tolist())
+        following.extend(pairs["_midi"].tolist())
+    return previous, following
+
+
 def melodic_interval_distribution(
     notes: pd.DataFrame,
     *,
     label: str = "selection",
     onset_candidates: Sequence[str] = ("Global Onset", "Onset", "global_onset", "Local Onset", "local_onset"),
-    duration_candidates: Sequence[str] = ("Duration", "duration"),
+    duration_candidates: Sequence[str] = _SEQUENTIAL_DURATION_COLUMNS,
     midi_candidates: Sequence[str] = ("MIDI", "midi"),
     voice_candidates: Sequence[str] = ("Voice", "voice"),
     by_voice: bool = True,
     require_monophonic: bool = True,
+    include_grace_notes: bool = False,
+    drop_tied_continuations: bool = True,
+    break_on_rest: bool = False,
+    max_gap: Optional[float] = None,
+    overlap_tolerance: float = 1e-5,
 ) -> Tuple[pd.DataFrame, pd.Series]:
     """
     Compute melodic interval distribution from successive notes.
@@ -2145,73 +2260,38 @@ def melodic_interval_distribution(
 
     If `require_monophonic=True`, each analyzed stream must be monophonic.
     This uses `check_monophonic_input(...)` and raises when overlaps are
-    detected in the active analysis stream(s).
+    detected in the active analysis stream(s). Grace notes and tied continuations
+    are excluded by default. Use `break_on_rest` or `max_gap` (in quarter
+    lengths) to exclude pairs separated by a gap in sounding duration.
     """
     if notes is None or len(notes) == 0:
         raise ValueError("Empty notes selection.")
 
-    df = notes.copy()
-
-    onset_col = None
-    for c in onset_candidates:
-        if c in df.columns:
-            onset_col = c
-            break
-    midi_col = None
-    for c in midi_candidates:
-        if c in df.columns:
-            midi_col = c
-            break
-    duration_col = None
-    for c in duration_candidates:
-        if c in df.columns:
-            duration_col = c
-            break
-    voice_col = None
-    for c in voice_candidates:
-        if c in df.columns:
-            voice_col = c
-            break
-
-    if onset_col is None or midi_col is None:
-        raise ValueError("Need onset and MIDI columns for interval analysis.")
-
-    df["_onset"] = pd.to_numeric(df[onset_col], errors="coerce")
-    df["_midi"] = pd.to_numeric(df[midi_col], errors="coerce")
-    df = df[df["_onset"].notnull() & df["_midi"].notnull()].copy()
-    if df.empty:
+    work, voice_col, gap_limit = _prepare_sequential_notes(
+        notes,
+        label=label,
+        onset_candidates=onset_candidates,
+        duration_candidates=duration_candidates,
+        midi_candidates=midi_candidates,
+        voice_candidates=voice_candidates,
+        by_voice=by_voice,
+        require_monophonic=require_monophonic,
+        include_grace_notes=include_grace_notes,
+        drop_tied_continuations=drop_tied_continuations,
+        break_on_rest=break_on_rest,
+        max_gap=max_gap,
+        overlap_tolerance=overlap_tolerance,
+    )
+    if work is None:
         raise ValueError("No valid onset/MIDI rows after filtering.")
-
-    if require_monophonic:
-        if duration_col is None:
-            raise ValueError(
-                "Could not verify monophony safely because no duration column was found. "
-                f"Tried: {list(duration_candidates)}"
-            )
-        check_monophonic_input(
-            df,
-            label=label,
-            onset_candidates=(onset_col,),
-            duration_candidates=(duration_col,),
-            voice_candidates=((voice_col,) if voice_col is not None else ()),
-            by_voice=bool(by_voice),
-            raise_on_polyphony=True,
-        )
-
-    if by_voice and voice_col is not None and voice_col in df.columns:
-        groups_iter = list(df.groupby(voice_col, dropna=False))
-    else:
-        groups_iter = [(None, df)]
-
-    interval_values: list[float] = []
-    for _group_name, group_df in groups_iter:
-        g = group_df.sort_values(["_onset", "_midi"], kind="mergesort").reset_index(drop=True)
-        if len(g) < 2:
-            continue
-        diffs = g["_midi"].diff().dropna()
-        interval_values.extend(float(v) for v in diffs.tolist())
-
-    intervals = pd.Series(interval_values, name="interval_semitones", dtype=float)
+    previous, following = _sequential_note_pairs(
+        work, voice_col=voice_col, gap_limit=gap_limit, overlap_tolerance=overlap_tolerance,
+    )
+    intervals = pd.Series(
+        [current - prior for prior, current in zip(previous, following)],
+        name="interval_semitones",
+        dtype=float,
+    )
 
     def label_interval(semitones: float) -> str:
         """
@@ -2219,19 +2299,16 @@ def melodic_interval_distribution(
 
         Compound intervals are folded into octaves and keep their direction.
         """
-        if pd.isna(semitones):
-            return "?"
-
-        if semitones > 0:
-            sign = "+"
-        elif semitones < 0:
-            sign = "-"
-        else:
-            sign = ""
-
-        n = int(round(abs(float(semitones))))
-        if n == 0:
-            return f"{sign}P1"
+        if semitones == 0:
+            return "P1"
+        sign = "+" if semitones > 0 else "-"
+        distance = abs(semitones)
+        n = round(distance)
+        if distance != n:
+            text = f"{distance:g}"
+            if float(text) != distance:
+                text = f"{distance:.6f}".rstrip("0").rstrip(".")
+            return f"{sign}{text} st"
 
         base_map = {
             0: ("P", 1),
@@ -2266,16 +2343,12 @@ def melodic_interval_distribution(
         )
         return dist_df, intervals
 
-    labels = intervals.map(label_interval)
-    order = intervals.round().astype(int)
-
     dist_df = (
-        pd.DataFrame({"interval": labels, "order": order})
-        .groupby("interval")
-        .agg(count=("order", "size"), mean_semitones=("order", "mean"))
-        .reset_index()
+        intervals.round(6).value_counts(sort=False).sort_index()
+        .rename_axis("mean_semitones").rename("count").reset_index()
     )
-    dist_df = dist_df.sort_values("mean_semitones").reset_index(drop=True)
+    dist_df.insert(0, "interval", dist_df["mean_semitones"].map(label_interval))
+    dist_df = dist_df[["interval", "count", "mean_semitones"]]
 
     return dist_df, intervals
 
@@ -2310,11 +2383,16 @@ def display_melodic_interval_distribution(
     *more_source_dfs: pd.DataFrame,
     source_labels: Optional[Sequence[str]] = None,
     onset_candidates: Sequence[str] = ("Global Onset", "Onset", "global_onset", "Local Onset", "local_onset"),
-    duration_candidates: Sequence[str] = ("Duration", "duration"),
+    duration_candidates: Sequence[str] = _SEQUENTIAL_DURATION_COLUMNS,
     midi_candidates: Sequence[str] = ("MIDI", "midi"),
     voice_candidates: Sequence[str] = ("Voice", "voice"),
     by_voice: bool = True,
     require_monophonic: bool = True,
+    include_grace_notes: bool = False,
+    drop_tied_continuations: bool = True,
+    break_on_rest: bool = False,
+    max_gap: Optional[float] = None,
+    overlap_tolerance: float = 1e-5,
     normalize: bool = False,
     backend: str = "plt",
     plot_width: int = 900,
@@ -2330,7 +2408,8 @@ def display_melodic_interval_distribution(
     Single-source calls return one interval distribution DataFrame. Multi-source
     calls return a mapping of source label -> interval distribution DataFrame.
     When `normalize=True`, counts are converted to per-source proportions and
-    raw counts are preserved in `count_raw`.
+    raw counts are preserved in `count_raw`. Sequential note and gap options
+    are forwarded to `melodic_interval_distribution`.
     """
     if not more_source_dfs and not isinstance(source_df, pd.DataFrame):
         if isinstance(source_df, (list, tuple)):
@@ -2357,6 +2436,11 @@ def display_melodic_interval_distribution(
             voice_candidates=voice_candidates,
             by_voice=bool(by_voice),
             require_monophonic=bool(require_monophonic),
+            include_grace_notes=include_grace_notes,
+            drop_tied_continuations=drop_tied_continuations,
+            break_on_rest=break_on_rest,
+            max_gap=max_gap,
+            overlap_tolerance=overlap_tolerance,
         )
         counts_df = _normalize_melodic_interval_counts(counts_df, bool(normalize))
         counts_df = _sort_melodic_interval_counts(counts_df)
@@ -2407,6 +2491,11 @@ def display_melodic_interval_distribution(
             voice_candidates=voice_candidates,
             by_voice=bool(by_voice),
             require_monophonic=bool(require_monophonic),
+            include_grace_notes=include_grace_notes,
+            drop_tied_continuations=drop_tied_continuations,
+            break_on_rest=break_on_rest,
+            max_gap=max_gap,
+            overlap_tolerance=overlap_tolerance,
         )
         counts_df_i = _normalize_melodic_interval_counts(counts_df_i, bool(normalize))
         counts_df_i = _sort_melodic_interval_counts(counts_df_i)
@@ -2466,13 +2555,18 @@ def display_successive_pitch_transition_heatmaps(
     *,
     source_labels: Optional[Sequence[str]] = None,
     onset_candidates: Sequence[str] = ("Global Onset", "Onset", "global_onset", "Local Onset", "local_onset"),
-    duration_candidates: Sequence[str] = ("Duration", "duration"),
+    duration_candidates: Sequence[str] = _SEQUENTIAL_DURATION_COLUMNS,
     midi_candidates: Sequence[str] = ("MIDI", "midi"),
     voice_candidates: Sequence[str] = ("Voice", "voice"),
     by_voice: bool = True,
     normalize: Union[bool, str, None] = False,  # False/'count' | True/'row' | 'column' | 'all'
     normalize_rows: Optional[bool] = None,
     require_monophonic: bool = True,
+    include_grace_notes: bool = False,
+    drop_tied_continuations: bool = True,
+    break_on_rest: bool = False,
+    max_gap: Optional[float] = None,
+    overlap_tolerance: float = 1e-5,
     max_pitches: Optional[int] = None,
     backend: str = "bokeh",
     plot_width: int = 1000,
@@ -2508,16 +2602,14 @@ def display_successive_pitch_transition_heatmaps(
       the check is applied separately per voice; overlaps across different
       voices are then allowed. If no duration column is available, the
       function raises because monophony cannot be verified safely.
+    include_grace_notes, drop_tied_continuations, break_on_rest, max_gap, overlap_tolerance:
+      These options have the same meaning as in `melodic_interval_distribution`.
+    max_pitches:
+      Limit the pitch axes by transition frequency after normalization.
     float_format:
       Optional Python-style float format for displayed values, e.g. '.3f'.
       Shorthand like '3f' is also accepted and treated as '.3f'.
     """
-
-    def _pick_first_existing(df: pd.DataFrame, candidates: Sequence[str]) -> Optional[str]:
-        for c in candidates:
-            if c in df.columns:
-                return c
-        return None
 
     def _as_df_list(src: Union[pd.DataFrame, Sequence[pd.DataFrame]]) -> list[pd.DataFrame]:
         if isinstance(src, pd.DataFrame):
@@ -2592,7 +2684,8 @@ def display_successive_pitch_transition_heatmaps(
         )
         df_long["prev"] = df_long["prev"].astype(str)
         df_long["next"] = df_long["next"].astype(str)
-        if _coerce_float_format(float_format_) is not None:
+        raw_counts = pd.api.types.is_integer_dtype(df_long["value"])
+        if not raw_counts and _coerce_float_format(float_format_) is not None:
             df_long["value_display"] = df_long["value"].map(
                 lambda v: _format_number_for_display(v, float_format_)
             )
@@ -2634,9 +2727,8 @@ def display_successive_pitch_transition_heatmaps(
                         ("next", "@next"),
                         (
                             "value",
-                            "@value_display"
-                            if _coerce_float_format(float_format_) is not None
-                            else "@value{0.000}",
+                            "@value" if raw_counts else
+                            ("@value_display" if "value_display" in df_long else "@value{0.000}"),
                         ),
                     ],
                 )
@@ -2651,7 +2743,7 @@ def display_successive_pitch_transition_heatmaps(
             ticker=BasicTicker(desired_num_ticks=10),
             location=(0, 0),
         )
-        bokeh_tick_format = _bokeh_tick_format_from_float_format(float_format_)
+        bokeh_tick_format = "0" if raw_counts else _bokeh_tick_format_from_float_format(float_format_)
         if bokeh_tick_format is not None:
             color_bar.formatter = NumeralTickFormatter(format=bokeh_tick_format)
         p.add_layout(color_bar, "right")
@@ -2722,105 +2814,56 @@ def display_successive_pitch_transition_heatmaps(
             outputs.append({"label": lbl, "pitch_matrix": None, "pc_matrix": None})
             continue
 
-        onset_col = _pick_first_existing(df, onset_candidates)
-        duration_col = _pick_first_existing(df, duration_candidates)
-        midi_col = _pick_first_existing(df, midi_candidates)
-        voice_col = _pick_first_existing(df, voice_candidates)
-        if onset_col is None:
-            raise ValueError(f"Could not find an onset column. Tried: {list(onset_candidates)}")
-        if midi_col is None:
-            raise ValueError(f"Could not find a MIDI column. Tried: {list(midi_candidates)}")
-
-        work = df.copy()
-        work["_onset"] = pd.to_numeric(work[onset_col], errors="coerce")
-        work["_midi"] = pd.to_numeric(work[midi_col], errors="coerce")
-        work = work[work["_onset"].notnull() & work["_midi"].notnull()].copy()
-        if work.empty:
+        work, voice_col, gap_limit = _prepare_sequential_notes(
+            df,
+            label=lbl,
+            onset_candidates=onset_candidates,
+            duration_candidates=duration_candidates,
+            midi_candidates=midi_candidates,
+            voice_candidates=voice_candidates,
+            by_voice=by_voice,
+            require_monophonic=require_monophonic,
+            include_grace_notes=include_grace_notes,
+            drop_tied_continuations=drop_tied_continuations,
+            break_on_rest=break_on_rest,
+            max_gap=max_gap,
+            overlap_tolerance=overlap_tolerance,
+        )
+        if work is None:
             print(f"=== Successive Pitch Transitions ({lbl}) ===")
-            print("No valid onset/MIDI rows after filtering -> nothing to analyze.")
+            print("No valid onset/MIDI rows after filtering.")
             outputs.append({"label": lbl, "pitch_matrix": None, "pc_matrix": None})
             continue
-
-        if require_monophonic:
-            if duration_col is None:
-                raise ValueError(
-                    "Could not verify monophony safely because no duration column was found. "
-                    f"Tried: {list(duration_candidates)}"
-                )
-            monophony_check = check_monophonic_input(
-                work,
-                label=lbl,
-                onset_candidates=(onset_col,),
-                duration_candidates=(duration_col,),
-                voice_candidates=((voice_col,) if voice_col is not None else ()),
-                by_voice=bool(by_voice),
-                raise_on_polyphony=False,
-            )
-            if not bool(monophony_check["is_monophonic"]):
-                first_overlap = monophony_check.get("first_overlap") or {}
-                start = first_overlap.get("start")
-                end = first_overlap.get("end")
-                max_polyphony = monophony_check.get("max_polyphony")
-                overlap_group = first_overlap.get("group")
-                scope = (
-                    f"voice {overlap_group!r}"
-                    if bool(monophony_check.get("checked_by_voice"))
-                    else "the analyzed stream"
-                )
-                raise ValueError(
-                    "Successive pitch bigrams require monophonic input, but overlapping notes "
-                    f"were detected in {scope} for source {lbl!r}. "
-                    f"First overlap span: [{start}, {end}] with max polyphony {max_polyphony}. "
-                    "Set require_monophonic=False to bypass this safety check."
-                )
-
-        # Collect successive pairs (prev -> next)
-        pairs_midi: list[tuple[int, int]] = []
-        if by_voice and voice_col is not None and voice_col in work.columns:
-            grouped = work.groupby(voice_col, dropna=False)
-            groups_iter = grouped
-        else:
-            groups_iter = [(None, work)]
-
-        for _voice, g in groups_iter:
-            g2 = g.sort_values(["_onset", "_midi"], kind="mergesort")
-            midis = g2["_midi"].round().astype(int).tolist()
-            for a, b in zip(midis, midis[1:]):
-                pairs_midi.append((a, b))
-
-        if not pairs_midi:
+        previous, following = _sequential_note_pairs(
+            work, voice_col=voice_col, gap_limit=gap_limit, overlap_tolerance=overlap_tolerance,
+        )
+        if not previous:
             print(f"=== Successive Pitch Transitions ({lbl}) ===")
             print("Not enough notes to form successive transitions.")
             outputs.append({"label": lbl, "pitch_matrix": None, "pc_matrix": None})
             continue
 
-        prev_m = pd.Series([a for a, _ in pairs_midi], name="prev_midi")
-        next_m = pd.Series([b for _, b in pairs_midi], name="next_midi")
-
-        mat_pitch = pd.crosstab(prev_m, next_m)
-
-        # Optional pitch-limit (keep the most frequent pitch classes in transitions)
+        prev_m = pd.Series(previous, name="prev_midi").round().astype(int)
+        next_m = pd.Series(following, name="next_midi").round().astype(int)
+        all_midis = sorted(set(prev_m) | set(next_m))
+        mat_pitch = pd.crosstab(prev_m, next_m).reindex(index=all_midis, columns=all_midis, fill_value=0)
+        frequency = mat_pitch.sum(axis=0) + mat_pitch.sum(axis=1)
+        mat_pitch = _normalize_matrix(mat_pitch, normalize_mode)
         if max_pitches is not None:
             try:
                 k = int(max_pitches)
-            except Exception:
-                k = None
-            if k is not None and k > 0:
-                freq = pd.concat([prev_m, next_m]).value_counts()
-                keep = set(freq.head(k).index.tolist())
-                mat_pitch = mat_pitch.loc[[i for i in mat_pitch.index if i in keep], [c for c in mat_pitch.columns if c in keep]]
+            except (TypeError, ValueError, OverflowError):
+                k = 0
+            if k > 0:
+                keep = sorted(frequency.sort_values(ascending=False, kind="stable").head(k).index)
+                mat_pitch = mat_pitch.loc[keep, keep]
 
-        # Make square for consistent axes
-        all_midis = sorted(set(mat_pitch.index.tolist()) | set(mat_pitch.columns.tolist()))
-        mat_pitch = mat_pitch.reindex(index=all_midis, columns=all_midis, fill_value=0)
+        def pitch_label(midi: int) -> str:
+            return midi_to_name(midi) or str(midi)
 
-        # Relabel MIDI -> pitch name
-        idx_names = [midi_to_name(int(m)) or str(int(m)) for m in mat_pitch.index.tolist()]
-        col_names = [midi_to_name(int(m)) or str(int(m)) for m in mat_pitch.columns.tolist()]
-        mat_pitch_named = mat_pitch.copy()
-        mat_pitch_named.index = idx_names
-        mat_pitch_named.columns = col_names
-        mat_pitch_named = _normalize_matrix(mat_pitch_named.astype(float), normalize_mode)
+        mat_pitch_named = mat_pitch.rename(index=pitch_label, columns=pitch_label)
+        mat_pitch_named.index.name = None
+        mat_pitch_named.columns.name = None
 
         # Pitch class matrix
         prev_pc = (prev_m % 12).astype(int)
@@ -2829,7 +2872,7 @@ def display_successive_pitch_transition_heatmaps(
         mat_pc_named = mat_pc.copy()
         mat_pc_named.index = [_PC_TO_NOTE[i] for i in range(12)]
         mat_pc_named.columns = [_PC_TO_NOTE[i] for i in range(12)]
-        mat_pc_named = _normalize_matrix(mat_pc_named.astype(float), normalize_mode)
+        mat_pc_named = _normalize_matrix(mat_pc_named, normalize_mode)
 
         print(f"=== Successive Pitch Transitions ({lbl}) ===")
         if show_table:
@@ -2905,6 +2948,9 @@ _ONSET_DEFAULT_BAR_COLOR: Tuple[str, ...] = ('#4682B4', '#adf542')
 
 _ONSET_PICKUP_TYPES = frozenset({'upbeat', 'pickup', 'anacrusis'})
 _ONSET_NONCONFORMING_METCON = frozenset({'false', '0', 'no'})
+_ONSET_CONFORMING_METCON = frozenset({'true', '1', 'yes'})
+_ONSET_TOLERANCE = 1e-6
+_UNKNOWN_SPAN_KEY = -1.0
 
 _ONSET_COUNTS_COLUMNS = (
     'source',
@@ -2922,13 +2968,6 @@ _ONSET_COUNTS_COLUMNS = (
 )
 
 
-def _onset_first_existing_column(df: pd.DataFrame, candidates: Sequence[str]) -> Optional[str]:
-    for col in candidates:
-        if col in df.columns:
-            return col
-    return None
-
-
 def _onset_clean_meta(value: Any) -> str:
     if value is None:
         return ''
@@ -2940,26 +2979,44 @@ def _onset_clean_meta(value: Any) -> str:
     return str(value).strip().lower()
 
 
-def _onset_meter_label(span: Any, float_format: Optional[str]) -> str:
-    try:
-        ql = float(span)
-    except Exception:
+def _format_onset_bin_label(value: float) -> str:
+    label = f'{value:.6f}'.rstrip('0').rstrip('.')
+    return '0' if label == '-0' else label
+
+
+def _onset_meter_label(span: float, float_format: Optional[str]) -> str:
+    span = float(span)
+    if not math.isfinite(span) or span == _UNKNOWN_SPAN_KEY:
         return 'unknown meter span'
-    ql_text = _format_number_for_display(ql, float_format)
-    if abs(ql - round(ql)) < 1e-6 and ql > 0:
-        return f'~{int(round(ql))}/4 ({ql_text} quarter lengths)'
-    eighths = ql * 2.0
-    if abs(eighths - round(eighths)) < 1e-6 and eighths > 0:
-        return f'~{int(round(eighths))}/8 ({ql_text} quarter lengths)'
+    ql_text = (
+        _format_number_for_display(span, float_format)
+        if _coerce_float_format(float_format) is not None
+        else _format_onset_bin_label(span)
+    )
+    if span == 3.0:
+        return f'~3/4 or 6/8 ({ql_text} quarter lengths)'
+    if span > 0 and span.is_integer():
+        return f'~{int(span)}/4 ({ql_text} quarter lengths)'
+    eighths = span * 2.0
+    if eighths > 0 and eighths.is_integer():
+        return f'~{int(eighths)}/8 ({ql_text} quarter lengths)'
     return f'{ql_text} quarter lengths'
 
 
+def _onset_meter_labels(spans: Sequence[float], float_format: Optional[str]) -> dict[float, str]:
+    labels = {span: _onset_meter_label(span, float_format) for span in spans}
+    repeated = pd.Series(list(labels.values()), dtype='object').duplicated(keep=False)
+    for span, duplicate in zip(labels, repeated):
+        if duplicate:
+            labels[span] = _onset_meter_label(span, None)
+    return labels
+
+
 def _onset_regular_span(spans: Sequence[Any]) -> float:
-    import numpy as np
     clean = pd.Series([
         round(float(span), 6)
         for span in spans
-        if pd.notna(span) and np.isfinite(float(span))
+        if pd.notna(span) and math.isfinite(float(span)) and span > 0
     ])
     if clean.empty:
         return float('nan')
@@ -2974,49 +3031,67 @@ def _onset_positive_min_step(values: Sequence[Any]) -> float:
     return min(diffs) if diffs else float('nan')
 
 
-def _onset_source_total_distance(reference_df: Optional[pd.DataFrame], starts: Sequence[float]) -> float:
-    if reference_df is None or len(reference_df) == 0:
-        return float('nan')
-    global_col = _onset_first_existing_column(reference_df, ['Global Onset', 'global_onset', 'Onset'])
-    duration_col = _onset_first_existing_column(reference_df, ['Duration', 'duration'])
-    if global_col is None:
-        return float('nan')
-    onset = pd.to_numeric(reference_df[global_col], errors='coerce')
-    if duration_col is not None:
-        duration = pd.to_numeric(reference_df[duration_col], errors='coerce').fillna(0.0)
-        end = (onset + duration).max()
-    else:
-        end = onset.max()
-    if pd.isna(end):
-        return float('nan')
-    start = min(starts) if starts else onset.min()
-    if pd.isna(start):
-        return float('nan')
-    return round(float(end - start), 6)
+def _onset_source_end(reference_df: pd.DataFrame, events_df: Optional[pd.DataFrame]) -> float:
+    ends = []
+    for frame, positive_only in ((reference_df, False), (events_df, True)):
+        if frame is None or frame.empty:
+            continue
+        if positive_only and 'type' in frame.columns:
+            # Measure rows describe meter and ties/slurs describe attachments.
+            # Their nominal lengths can extend past the actual timed score.
+            event_type = frame['type'].astype('string').str.strip().str.lower()
+            timed_types = {'note', 'chord', 'rest', 'mrest', 'multirest', 'space', 'mspace'}
+            frame = frame[event_type.isin(timed_types) | event_type.isna() | event_type.eq('')]
+        global_col = _first_existing_column(frame, ('Global Onset', 'global_onset', 'Onset'))
+        if global_col is None:
+            continue
+        onset = pd.to_numeric(frame[global_col], errors='coerce')
+        if positive_only:
+            duration_col = _first_existing_column(frame, ('Duration', 'duration'))
+        else:
+            duration_col = _first_valid_duration_column(frame, _SEQUENTIAL_DURATION_COLUMNS)
+        if duration_col is not None:
+            duration = pd.to_numeric(frame[duration_col], errors='coerce')
+            valid_duration = np.isfinite(duration) & (duration > 0)
+            if positive_only:
+                onset = onset[valid_duration] + duration[valid_duration]
+            else:
+                onset = onset + duration.where(valid_duration, 0)
+        elif positive_only:
+            continue
+        ends.append(onset[np.isfinite(onset)].max())
+    return float(pd.Series(ends, dtype=float).max())
 
 
 def _onset_fallback_measure_starts(reference_df: Optional[pd.DataFrame]) -> list[float]:
     if reference_df is None:
         return []
-    measure_col = _onset_first_existing_column(reference_df, ['Measure', 'measure'])
-    global_col = _onset_first_existing_column(reference_df, ['Global Onset', 'global_onset', 'Onset'])
+    measure_col = _first_existing_column(reference_df, ['Measure', 'measure'])
+    global_col = _first_existing_column(reference_df, ['Global Onset', 'global_onset', 'Onset'])
     if measure_col is None or global_col is None:
         return []
-    ref = reference_df[[measure_col, global_col]].copy()
-    ref['_measure'] = pd.to_numeric(ref[measure_col], errors='coerce')
-    ref['_global_onset'] = pd.to_numeric(ref[global_col], errors='coerce')
-    ref = ref.dropna(subset=['_measure', '_global_onset'])
-    if ref.empty:
-        return []
-    return sorted(ref.groupby('_measure')['_global_onset'].min().round(6).unique().tolist())
+    onsets = pd.to_numeric(reference_df[global_col], errors='coerce')
+    ref = pd.DataFrame({'measure': reference_df[measure_col], 'onset': onsets})
+    ref = ref[np.isfinite(ref['onset'])]
+    first_onset = ref.groupby('measure', sort=False, observed=True)['onset'].min().sort_values()
+    local_col = _first_existing_column(reference_df, ['Local Onset', 'local_onset'])
+    if local_col is not None:
+        local = pd.to_numeric(reference_df[local_col], errors='coerce')
+        valid_local = np.isfinite(local) & (local >= 0) & (onsets >= 0)
+        adjusted = (onsets - local).where(valid_local)
+        inferred = adjusted.groupby(reference_df[measure_col], sort=False, observed=True).min()
+        inferred = inferred.reindex(first_onset.index)
+        previous = first_onset.shift(fill_value=-np.inf)
+        use_inferred = (first_onset >= 0) & (inferred > previous) & (inferred <= first_onset)
+        first_onset = first_onset.where(~use_inferred, inferred)
+    return sorted(first_onset.round(6).unique().tolist())
 
 
 def _onset_resolve_measure_starts(
     reference_df: Optional[pd.DataFrame],
     measure_offsets: Optional[Sequence[Any]],
 ) -> Tuple[list[float], str]:
-    import numpy as np
-    if measure_offsets:
+    if measure_offsets is not None:
         clean: list[float] = []
         for value in measure_offsets:
             try:
@@ -3050,6 +3125,10 @@ def _onset_metadata_by_measure_start(
     metadata: dict[float, dict[str, Any]] = {}
     for _, row in measures.iterrows():
         key = float(row['_measure_start_key'])
+        earlier_metcon = _onset_clean_meta(metadata.get(key, {}).get('measure_metcon'))
+        current_metcon = _onset_clean_meta(row.get('measure_metcon'))
+        if earlier_metcon in _ONSET_CONFORMING_METCON and current_metcon not in _ONSET_CONFORMING_METCON:
+            continue
         metadata[key] = {
             'measure_type': row.get('measure_type', pd.NA),
             'measure_metcon': row.get('measure_metcon', pd.NA),
@@ -3062,8 +3141,7 @@ def _onset_metadata_by_measure_start(
 def _onset_classify_measure(
     row: Mapping[str, Any],
     regular_span: float,
-    first_measure_index: int,
-    last_measure_index: int,
+    spans: np.ndarray,
     edge_mode: str,
     use_measure_metadata: bool,
 ) -> str:
@@ -3071,76 +3149,128 @@ def _onset_classify_measure(
     measure_type = _onset_clean_meta(row.get('measure_type'))
     metcon = _onset_clean_meta(row.get('measure_metcon'))
     measure_index = int(row.get('inferred_measure_index'))
-    is_short = pd.notna(span) and pd.notna(regular_span) and float(span) < float(regular_span) - 1e-6
+    is_short = pd.notna(span) and pd.notna(regular_span) and float(span) < float(regular_span) - _ONSET_TOLERANCE
     is_nonconforming = metcon in _ONSET_NONCONFORMING_METCON
     is_pickup_type = measure_type in _ONSET_PICKUP_TYPES
 
-    if is_short and measure_index == first_measure_index:
-        if use_measure_metadata and (is_pickup_type or is_nonconforming):
-            return 'pickup_right_aligned'
+    if not is_short or (use_measure_metadata and metcon in _ONSET_CONFORMING_METCON):
+        return 'regular'
+    if measure_index == 1:
+        explicit_pickup = use_measure_metadata and (is_pickup_type or is_nonconforming)
         if edge_mode == 'merge_to_regular':
-            return 'pickup_right_aligned_inferred'
-    if is_short and measure_index == last_measure_index:
-        if use_measure_metadata and is_nonconforming:
-            return 'incomplete_final_left_aligned'
+            if explicit_pickup:
+                return 'pickup_right_aligned'
+            if len(spans) >= 2 and math.isfinite(spans[1]) and span < spans[1] - _ONSET_TOLERANCE:
+                return 'pickup_right_aligned_inferred'
+            return 'regular'
+        return 'pickup_split_as_meter' if explicit_pickup else 'regular'
+    if measure_index == len(spans):
+        explicit_final = use_measure_metadata and is_nonconforming
         if edge_mode == 'merge_to_regular':
-            return 'incomplete_final_left_aligned_inferred'
-    if is_short and not (measure_index == first_measure_index or measure_index == last_measure_index):
-        if edge_mode == 'merge_to_regular':
-            return 'short_internal_merged'
-        return 'short_internal_split_as_meter'
-    return 'regular'
+            if explicit_final:
+                return 'incomplete_final_left_aligned'
+            if len(spans) >= 2 and math.isfinite(spans[-2]) and span < spans[-2] - _ONSET_TOLERANCE:
+                return 'incomplete_final_left_aligned_inferred'
+            return 'regular'
+        return 'incomplete_final_split_as_meter' if explicit_final else 'regular'
+    return 'short_internal_split_as_meter'
 
 
-def _onset_pack_internal_runs(
-    work: pd.DataFrame,
+def _onset_packed_measure_slices(
+    spans: np.ndarray, regular_span: float, all_nonconforming: bool,
+) -> Iterator[slice]:
+    lower = regular_span - _ONSET_TOLERANCE
+    upper = regular_span + _ONSET_TOLERANCE
+    total = math.fsum(spans)
+    if lower <= total <= upper:
+        yield slice(0, len(spans))
+        return
+    uniform = spans.max() <= spans.min() + _ONSET_TOLERANCE
+    if total < lower or (uniform and not all_nonconforming):
+        return
+
+    # A sliding window finds consecutive exact sub-runs. Once one is packed,
+    # start a new window so each split measure keeps its own downbeat.
+    start = 0
+    span_sum = 0.0
+    for end, span in enumerate(spans):
+        span_sum += span
+        while span_sum > upper and start < end:
+            span_sum -= spans[start]
+            start += 1
+        if start < end and lower <= span_sum <= upper:
+            yield slice(start, end + 1)
+            start = end + 1
+            span_sum = 0.0
+
+
+def _onset_measure_table(
+    starts: np.ndarray,
+    spans: np.ndarray,
+    metadata: Mapping[float, Mapping[str, Any]],
     regular_span: float,
+    edge_mode: str,
+    use_measure_metadata: bool,
 ) -> pd.DataFrame:
-    """Offset onsets in runs of consecutive `short_internal_merged` measures so that
-    they pack into a virtual regular-sized measure (e.g. a 3+1 split becomes 0..3)."""
-    internal_merged_mask = work['measure_handling'] == 'short_internal_merged'
-    if not internal_merged_mask.any() or pd.isna(regular_span):
-        return work
-
-    measure_info = (
-        work[['inferred_measure_index', 'measure_span_quarters', 'measure_handling']]
-        .drop_duplicates(subset='inferred_measure_index')
-        .sort_values('inferred_measure_index')
-        .reset_index(drop=True)
+    spans = spans.round(6)
+    measures = pd.DataFrame({
+        'inferred_measure_index': np.arange(1, len(starts) + 1),
+        'inferred_measure_start': starts,
+        'measure_span_quarters': spans,
+    })
+    for name in ('measure_type', 'measure_metcon', 'measure_join', 'measure_n'):
+        measures[name] = [metadata.get(start, {}).get(name, pd.NA) for start in starts]
+    measures['measure_handling'] = measures.apply(
+        lambda row: _onset_classify_measure(row, regular_span, spans, edge_mode, use_measure_metadata),
+        axis=1,
     )
-    cumulative_offset: dict[int, float] = {}
-    run_offset = 0.0
-    prev_idx: Optional[int] = None
-    prev_handling: Optional[str] = None
-    prev_span = 0.0
-    for _, info_row in measure_info.iterrows():
-        idx = int(info_row['inferred_measure_index'])
-        handling = info_row['measure_handling']
-        span_value = float(info_row['measure_span_quarters']) if pd.notna(info_row['measure_span_quarters']) else 0.0
-        if handling == 'short_internal_merged':
-            if prev_handling == 'short_internal_merged' and prev_idx is not None and idx == prev_idx + 1:
-                candidate = run_offset + prev_span
-                if candidate + span_value > float(regular_span) + 1e-6:
-                    candidate = 0.0
-                run_offset = candidate
-            else:
-                run_offset = 0.0
-            cumulative_offset[idx] = run_offset
-        else:
-            run_offset = 0.0
-        prev_idx = idx
-        prev_handling = handling
-        prev_span = span_value
+    measures['onset_offset'] = 0.0
+    measures['display_span_quarters'] = measures['measure_span_quarters']
+    if edge_mode != 'merge_to_regular' or not math.isfinite(regular_span):
+        return measures
 
-    offsets_series = (
-        work.loc[internal_merged_mask, 'inferred_measure_index']
-        .map(cumulative_offset)
-        .astype(float)
+    # Keep contiguous bars in a regular opening or closing meter section,
+    # even when another meter is more common across the score.
+    handling = measures['measure_handling']
+    opening = np.logical_and.accumulate(np.isclose(spans, spans[0], atol=_ONSET_TOLERANCE, rtol=0))
+    closing = np.logical_and.accumulate(np.isclose(spans[::-1], spans[-1], atol=_ONSET_TOLERANCE, rtol=0))[::-1]
+    edge_section = (opening & (handling.iat[0] == 'regular')) | (closing & (handling.iat[-1] == 'regular'))
+    measures.loc[edge_section & handling.eq('short_internal_split_as_meter'), 'measure_handling'] = 'regular'
+
+    # Check every remaining run of short internal bars. A conforming bar
+    # rules out packing that run, including all its neighbors.
+    short = (measures['measure_span_quarters'] < regular_span - _ONSET_TOLERANCE) & ~edge_section
+    short.iloc[[0, -1]] = False
+    metcon = measures['measure_metcon'].map(_onset_clean_meta)
+    runs = short.ne(short.shift(fill_value=False)).cumsum()
+    for _, run in measures.loc[short].groupby(runs[short]):
+        run_metcon = metcon.loc[run.index]
+        if len(run) < 2 or (use_measure_metadata and run_metcon.isin(_ONSET_CONFORMING_METCON).any()):
+            continue
+        all_nonconforming = use_measure_metadata and run_metcon.isin(_ONSET_NONCONFORMING_METCON).all()
+        run_spans = run['measure_span_quarters']
+        for packed in _onset_packed_measure_slices(run_spans.to_numpy(), regular_span, all_nonconforming):
+            packed_spans = run_spans.iloc[packed]
+            measures.loc[packed_spans.index, 'measure_handling'] = 'short_internal_merged'
+            measures.loc[packed_spans.index, 'onset_offset'] = packed_spans.cumsum() - packed_spans
+
+    handling = measures['measure_handling']
+    pickup = handling.str.startswith('pickup_right_aligned')
+    measures.loc[pickup, 'onset_offset'] = regular_span - measures.loc[pickup, 'measure_span_quarters']
+    align = pickup | handling.str.startswith('incomplete_final_left_aligned') | handling.eq('short_internal_merged')
+    unknown_final = measures['measure_span_quarters'].isna()
+    measures.loc[align | unknown_final, 'display_span_quarters'] = regular_span
+    return measures
+
+
+def _onset_multi_meter_warning(label: str, meter_groups: Sequence[str]) -> Optional[str]:
+    if len(meter_groups) <= 1:
+        return None
+    return (
+        f"Warning: {label!r} contains multiple inferred measure spans/time signatures after "
+        f"metadata handling: {', '.join(meter_groups)}. "
+        'Histograms will be drawn separately by time signature.'
     )
-    work.loc[internal_merged_mask, 'onset_within_measure_raw'] = (
-        work.loc[internal_merged_mask, 'onset_within_measure_raw'].astype(float) + offsets_series
-    ).round(6)
-    return work
 
 
 def build_onset_position_counts(
@@ -3166,7 +3296,8 @@ def build_onset_position_counts(
         Label used to identify the source in the returned counts table.
     reference_df : pandas.DataFrame, optional
         Full source DataFrame used as a reference for measure-start fallback
-        and total-distance computation. Defaults to `df`.
+        and total distance, including the final note's logical duration when
+        available. Defaults to `df`.
     events_df : pandas.DataFrame, optional
         Events DataFrame containing `type='measure'` rows with `measure_type`,
         `measure_metcon`, `measure_join`, `measure_n` metadata. Used when
@@ -3179,13 +3310,17 @@ def build_onset_position_counts(
     normalize : bool
         When True the `count` column holds proportions per (source, meter_group).
     edge_measure_mode : {'merge_to_regular', 'split_by_span'}
-        How to handle short edge / split-internal measures. With
-        `merge_to_regular`, pickups are right-aligned, incomplete finals
-        left-aligned, and runs of consecutive short internal measures are
-        packed into a virtual regular-sized measure.
+        With `merge_to_regular`, pickups are right-aligned and incomplete
+        final measures are left-aligned. Without metadata a short edge bar
+        must also be shorter than its neighbor to qualify. Consecutive short
+        internal bars can be packed into one or more regular measures when
+        their spans sum exactly to the regular span and the run has no
+        explicitly conforming bars.
     use_measure_metadata : bool
         When True, MEI measure metadata in `events_df` is consulted to detect
-        pickups and incomplete final measures.
+        pickups and incomplete final measures, and to preserve conforming bars.
+        Positive durations of timed notes, chords, rests and spaces also
+        contribute to the source end.
     float_format : str or None
         Optional Python-style float format for the meter group label.
 
@@ -3197,13 +3332,19 @@ def build_onset_position_counts(
         Diagnostic summary with measure-start source, regular span, warnings,
         and a per-measure debug DataFrame.
     """
-    import numpy as np
+    tol = _ONSET_TOLERANCE
+    try:
+        step = float(bin_size)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("bin_size must be finite and positive.") from None
+    if isinstance(bin_size, (bool, np.bool_)) or not math.isfinite(step) or step <= 0:
+        raise ValueError("bin_size must be finite and positive.")
 
     edge_mode = str(edge_measure_mode).strip().lower()
     if edge_mode not in {'merge_to_regular', 'split_by_span'}:
         raise ValueError("edge_measure_mode must be 'merge_to_regular' or 'split_by_span'.")
 
-    global_col = _onset_first_existing_column(df, ['Global Onset', 'global_onset', 'Onset'])
+    global_col = _first_existing_column(df, ['Global Onset', 'global_onset', 'Onset'])
     if global_col is None:
         raise ValueError(f'{label}: no Global Onset column found.')
 
@@ -3213,74 +3354,30 @@ def build_onset_position_counts(
     if not starts:
         raise ValueError(f'{label}: could not determine measure starts.')
 
-    metadata_by_start = _onset_metadata_by_measure_start(events_df, use_measure_metadata)
     starts_arr = np.array(starts, dtype=float)
-    source_distance = _onset_source_total_distance(reference_df, starts)
-    spans_arr = np.diff(starts_arr) if len(starts_arr) > 1 else np.array([], dtype=float)
-    if starts and pd.notna(source_distance):
-        source_end = float(min(starts)) + float(source_distance)
-        if source_end > float(starts_arr[-1]) + 1e-6:
-            spans_arr = np.append(spans_arr, round(source_end - float(starts_arr[-1]), 6))
+    source_end = _onset_source_end(reference_df, events_df)
+    source_distance = round(source_end - starts_arr[0], 6)
+    final_span = source_end - starts_arr[-1] if source_end > starts_arr[-1] + tol else np.nan
+    spans_arr = np.append(np.diff(starts_arr), final_span)
     regular_span = _onset_regular_span(spans_arr)
+    measures = _onset_measure_table(
+        starts_arr, spans_arr, _onset_metadata_by_measure_start(events_df, use_measure_metadata),
+        regular_span, edge_mode, use_measure_metadata,
+    )
 
     empty = pd.DataFrame(columns=list(_ONSET_COUNTS_COLUMNS))
-
-    work = df.copy()
-    work['_global_onset'] = pd.to_numeric(work[global_col], errors='coerce')
-    work = work.dropna(subset=['_global_onset'])
-    if work.empty:
+    onset_values = pd.to_numeric(df[global_col], errors='coerce').to_numpy(dtype=float)
+    measure_idx = np.searchsorted(starts_arr, onset_values + tol, side='right') - 1
+    valid = np.isfinite(onset_values) & (measure_idx >= 0)
+    if not valid.any():
         return empty, {}
 
-    onset_values = work['_global_onset'].to_numpy(dtype=float)
-    measure_idx = np.searchsorted(starts_arr, onset_values, side='right') - 1
-    valid = measure_idx >= 0
-    if len(spans_arr):
-        valid = valid & (measure_idx < len(spans_arr))
-    work = work.loc[valid].copy()
     measure_idx = measure_idx[valid]
-    onset_values = onset_values[valid]
-    if work.empty:
-        return empty, {}
+    work = measures.iloc[measure_idx].reset_index(drop=True)
+    raw = onset_values[valid] - starts_arr[measure_idx]
+    raw[(raw >= -tol) & (raw < 0)] = 0.0
+    work['onset_within_measure_raw'] = raw + work['onset_offset']
 
-    work['inferred_measure_index'] = measure_idx + 1
-    work['inferred_measure_start'] = starts_arr[measure_idx]
-    work['onset_within_measure_raw'] = (onset_values - starts_arr[measure_idx]).round(6)
-    work.loc[work['onset_within_measure_raw'].abs() < 1e-6, 'onset_within_measure_raw'] = 0.0
-    if len(spans_arr):
-        work['measure_span_quarters'] = np.round(spans_arr[measure_idx], 6)
-    else:
-        work['measure_span_quarters'] = np.nan
-
-    meta_rows = (
-        work['inferred_measure_start']
-        .round(6)
-        .map(metadata_by_start)
-        .map(lambda value: value if isinstance(value, dict) else {})
-    )
-    work['measure_type'] = meta_rows.map(lambda v: v.get('measure_type', pd.NA))
-    work['measure_metcon'] = meta_rows.map(lambda v: v.get('measure_metcon', pd.NA))
-    work['measure_join'] = meta_rows.map(lambda v: v.get('measure_join', pd.NA))
-    work['measure_n'] = meta_rows.map(lambda v: v.get('measure_n', pd.NA))
-
-    first_measure_index = int(np.nanmin(work['inferred_measure_index']))
-    last_measure_index = int(np.nanmax(work['inferred_measure_index']))
-    work['measure_handling'] = work.apply(
-        lambda row: _onset_classify_measure(
-            row, regular_span, first_measure_index, last_measure_index, edge_mode, use_measure_metadata,
-        ),
-        axis=1,
-    )
-
-    pickup_mask = work['measure_handling'].astype(str).str.startswith('pickup_right_aligned')
-    if pickup_mask.any() and pd.notna(regular_span):
-        work.loc[pickup_mask, 'onset_within_measure_raw'] = (
-            work.loc[pickup_mask, 'onset_within_measure_raw']
-            + (float(regular_span) - work.loc[pickup_mask, 'measure_span_quarters'].astype(float))
-        ).round(6)
-
-    work = _onset_pack_internal_runs(work, regular_span)
-
-    step = float(bin_size)
     smallest_onset_step = _onset_positive_min_step(work['onset_within_measure_raw'])
     bin_warning: Optional[str] = None
     if pd.notna(smallest_onset_step) and step > float(smallest_onset_step) + 1e-9:
@@ -3289,27 +3386,26 @@ def build_onset_position_counts(
             f"onset-position step in {label!r} ({smallest_onset_step:g}). Some positions will be merged."
         )
 
-    work['onset_within_measure'] = ((work['onset_within_measure_raw'] / step).round() * step).round(6)
+    raw = work['onset_within_measure_raw']
+    # Steps below this precision cannot produce distinct six-decimal bins.
+    quantized = ((raw / step).round() * step).round(6) if step >= 1e-9 else raw.round(6)
+    effective_span = work['display_span_quarters']
+    at_end = np.isfinite(effective_span) & (effective_span > 0) & (quantized >= effective_span - tol)
 
-    display_span = work['measure_span_quarters'].copy()
-    edge_mask = work['measure_handling'].astype(str).str.startswith(
-        ('pickup_right_aligned', 'incomplete_final_left_aligned', 'short_internal_merged')
-    )
-    if edge_mode == 'merge_to_regular' and pd.notna(regular_span):
-        display_span = display_span.mask(edge_mask, float(regular_span))
-    work['display_span_quarters'] = display_span
-    work['meter_group'] = work['display_span_quarters'].map(
-        lambda value: _onset_meter_label(value, float_format) if pd.notna(value) else 'unknown meter span'
-    )
+    def last_bin(span: float) -> float:
+        if step >= 1e-9:
+            clamped = round(math.floor((span - 1e-9) / step) * step, 6)
+            if clamped < span:
+                return max(0.0, clamped)
+        # Very fine steps can round that last grid point back to the boundary.
+        return max(0.0, round(span - tol, 6))
 
-    represented_meter_groups = work['meter_group'].dropna().unique().tolist()
-    multi_meter_warning: Optional[str] = None
-    if len(represented_meter_groups) > 1:
-        multi_meter_warning = (
-            f"Warning: {label!r} contains multiple inferred measure spans/time signatures after "
-            f"metadata handling: {', '.join(str(group) for group in represented_meter_groups)}. "
-            'Histograms will be drawn separately by time signature.'
-        )
+    quantized.loc[at_end] = effective_span[at_end].map(last_bin)
+    work['onset_within_measure'] = quantized.mask(quantized == 0, 0.0)
+    work['span_key'] = effective_span.round(6).fillna(_UNKNOWN_SPAN_KEY)
+    meter_labels = _onset_meter_labels(work['span_key'].unique(), float_format)
+    represented_meter_groups = list(meter_labels.values())
+    multi_meter_warning = _onset_multi_meter_warning(label, represented_meter_groups)
 
     measure_debug = (
         work.groupby('inferred_measure_index', dropna=False)
@@ -3337,32 +3433,24 @@ def build_onset_position_counts(
     )
 
     counts = (
-        work.groupby(['meter_group', 'onset_within_measure'], dropna=False)
+        work.groupby(['span_key', 'onset_within_measure'])
         .size()
         .rename('count_raw')
         .reset_index()
-        .sort_values(['meter_group', 'onset_within_measure'])
-        .reset_index(drop=True)
     )
-    counts.insert(0, 'source', label)
-
-    measure_counts = work.groupby('meter_group')['inferred_measure_index'].nunique().to_dict()
-    span_values = work.groupby('meter_group')['display_span_quarters'].first().to_dict()
-    handling_values = (
-        work.groupby('meter_group')['measure_handling']
-        .apply(lambda values: ', '.join(sorted({str(v) for v in values})))
-        .to_dict()
-    )
-    counts.insert(2, 'time_signature_info', counts['meter_group'])
-    counts.insert(3, 'measure_count', counts['meter_group'].map(measure_counts).astype(int))
-    counts.insert(4, 'total_distance_quarters', source_distance)
-    counts.insert(5, 'measure_start_source', start_source)
-    counts.insert(6, 'measure_span_quarters', counts['meter_group'].map(span_values))
-    counts.insert(7, 'measure_handling', counts['meter_group'].map(handling_values))
-    counts['share'] = counts.groupby(['source', 'meter_group'])['count_raw'].transform(
-        lambda series: series / series.sum()
-    )
+    counts['source'] = label
+    counts['meter_group'] = counts['span_key'].map(meter_labels)
+    counts['time_signature_info'] = counts['meter_group']
+    counts['total_distance_quarters'] = source_distance
+    counts['measure_start_source'] = start_source
+    meter = work.groupby('span_key')
+    counts['measure_count'] = counts['span_key'].map(meter['inferred_measure_index'].nunique())
+    counts['measure_span_quarters'] = counts['span_key'].mask(counts['span_key'] == _UNKNOWN_SPAN_KEY)
+    handling = meter['measure_handling'].agg(lambda values: ', '.join(sorted(set(values))))
+    counts['measure_handling'] = counts['span_key'].map(handling)
+    counts['share'] = counts['count_raw'] / counts.groupby('span_key')['count_raw'].transform('sum')
     counts['count'] = counts['share'] if normalize else counts['count_raw']
+    counts = counts[list(_ONSET_COUNTS_COLUMNS)].sort_values(['meter_group', 'onset_within_measure']).reset_index(drop=True)
 
     measure_metadata_rows = 0
     if events_df is not None and isinstance(events_df, pd.DataFrame):
@@ -3440,9 +3528,9 @@ def display_onset_position_histogram(
     source_df: Union[pd.DataFrame, Sequence[pd.DataFrame]],
     *more_source_dfs: pd.DataFrame,
     source_labels: Optional[Sequence[str]] = None,
-    reference_dfs: Optional[Sequence[Optional[pd.DataFrame]]] = None,
-    events_dfs: Optional[Sequence[Optional[pd.DataFrame]]] = None,
-    measure_offsets: Optional[Sequence[Optional[Sequence[Any]]]] = None,
+    reference_dfs: Optional[Union[pd.DataFrame, Sequence[Optional[pd.DataFrame]]]] = None,
+    events_dfs: Optional[Union[pd.DataFrame, Sequence[Optional[pd.DataFrame]]]] = None,
+    measure_offsets: Optional[Union[Sequence[float], Sequence[Optional[Sequence[Any]]]]] = None,
     dfs_by_name: Optional[Mapping[str, pd.DataFrame]] = None,
     results: Optional[Sequence[Mapping[str, Any]]] = None,
     selection: Optional[pd.DataFrame] = None,
@@ -3470,8 +3558,8 @@ def display_onset_position_histogram(
     With `edge_measure_mode='merge_to_regular'`:
       - Pickup measures are right-aligned into the regular grid.
       - Incomplete final measures are left-aligned.
-      - Consecutive short internal measures whose spans sum to the regular span
-        are packed into a single virtual regular measure.
+      - Opening and closing meter sections keep their own grid.
+      - Split internal bars can be packed into successive regular measures.
 
     Returns the counts DataFrame for a single source, or a dict mapping label
     to counts DataFrame for multiple sources.
@@ -3513,6 +3601,15 @@ def display_onset_position_histogram(
         chosen.extend(fallback[len(chosen):])
         return chosen
 
+    if isinstance(reference_dfs, pd.DataFrame):
+        reference_dfs = [reference_dfs]
+    if isinstance(events_dfs, pd.DataFrame):
+        events_dfs = [events_dfs]
+    if n_sources == 1 and measure_offsets is not None:
+        measure_offsets = list(measure_offsets)
+        if measure_offsets and all(pd.api.types.is_scalar(value) for value in measure_offsets):
+            measure_offsets = [measure_offsets]
+
     refs_list = _pick(reference_dfs, auto_refs)
     events_list = _pick(events_dfs, auto_events)
     offsets_list = _pick(measure_offsets, auto_offsets)
@@ -3536,10 +3633,24 @@ def display_onset_position_histogram(
         counts_by_label[label] = counts
         summaries[label] = summary
 
+    # Disambiguate span labels across sources as well as within each source.
+    span_keys = {
+        label: counts['measure_span_quarters'].fillna(_UNKNOWN_SPAN_KEY)
+        for label, counts in counts_by_label.items()
+    }
+    meter_labels = _onset_meter_labels(
+        sorted({span for keys in span_keys.values() for span in keys}), float_format,
+    )
+    for label, counts in counts_by_label.items():
+        summary = summaries[label]
+        counts['meter_group'] = span_keys[label].map(meter_labels)
+        counts['time_signature_info'] = counts['meter_group']
+        if summary:
+            summary['meter_groups'] = counts['meter_group'].unique().tolist()
         if summary.get('bin_warning'):
             print(summary['bin_warning'])
         if summary.get('multi_meter_warning'):
-            print(summary['multi_meter_warning'])
+            print(_onset_multi_meter_warning(label, summary['meter_groups']))
 
         if show_table:
             print(f'=== Onset Position Histogram ({label}) ===')
@@ -3599,13 +3710,10 @@ def display_onset_position_histogram(
 
     backend_opt = (backend or 'bokeh').strip().lower()
     if backend_opt != 'none' and counts_by_label:
-        meter_groups_in_counts = sorted(set().union(*[
-            set(df['meter_group'].dropna().tolist())
-            for df in counts_by_label.values()
-        ]))
-        for meter_group in meter_groups_in_counts:
+        color_by_label = dict(zip(labels, _normalize_color_input(bar_color, n_sources, _DEFAULT_PITCH_PALETTE)))
+        for span_key, meter_group in sorted(meter_labels.items(), key=lambda item: item[1]):
             group_counts = {
-                lab: df[df['meter_group'] == meter_group].copy()
+                lab: df.loc[span_keys[lab] == span_key]
                 for lab, df in counts_by_label.items()
             }
             group_counts = {lab: df for lab, df in group_counts.items() if not df.empty}
@@ -3616,9 +3724,9 @@ def display_onset_position_histogram(
                 set(df['onset_within_measure'].tolist())
                 for df in group_counts.values()
             ]))
-            x_labels = [f'{float(value):.3g}' for value in categories]
+            x_labels = [_format_onset_bin_label(value) for value in categories]
             title = f'Onset Position Histogram - {meter_group}'
-            if len(meter_groups_in_counts) > 1:
+            if len(meter_labels) > 1:
                 print(f'Drawing separate combined plot for {meter_group}.')
             series_values: list[list[float]] = []
             for lab in active_labels:
@@ -3635,7 +3743,7 @@ def display_onset_position_histogram(
                 plot_width=plot_width,
                 plot_height=plot_height,
                 show_hover=bool(show_hover),
-                bar_color=bar_color,
+                bar_color=[color_by_label[lab] for lab in active_labels],
                 default_palette=_DEFAULT_PITCH_PALETTE,
                 float_format=float_format,
             )
@@ -3660,6 +3768,7 @@ __all__ = [
     'plot_duration_distribution',
     'display_duration_distribution',
     'extract_selected_xml_ids',
+    'display_filtered_piano_roll',
     'check_monophonic_input',
     'melodic_interval_distribution',
     'display_melodic_interval_distribution',
