@@ -3,8 +3,9 @@ from __future__ import annotations
 import math
 from decimal import Decimal
 from functools import lru_cache
+from itertools import product
 from numbers import Integral, Real
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -12,6 +13,7 @@ import pandas as pd
 
 __all__ = [
     "resize_kernel",
+    "transform_kernel",
     "pad_for_same",
     "kernel_placement_starts",
     "count_kernel_placements",
@@ -89,6 +91,162 @@ def _validate_set_grids(matrix, kernel):
 def _validate_row_order(row_order):
     if row_order not in (None, "low_to_high", "high_to_low"):
         raise ValueError("row_order must be None, 'low_to_high', or 'high_to_low'.")
+
+
+_TRANSFORMATION_CODES = {
+    "p": "P", "prime": "P", "original": "P", "identity": "P",
+    "r": "R", "retrograde": "R",
+    "i": "I", "inversion": "I",
+    "ri": "RI", "retrograde_inversion": "RI", "retrograde-inversion": "RI",
+}
+
+
+def _transformation_code(transformation: str) -> str:
+    if isinstance(transformation, str):
+        code = _TRANSFORMATION_CODES.get(transformation.strip().lower())
+        if code is not None:
+            return code
+    raise ValueError(f"Unknown transformation {transformation!r}. Choose P, R, I, or RI.")
+
+
+def _normalize_transformations(transformations: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(transformations, str):
+        transformations = (transformations,)
+    try:
+        values = iter(transformations)
+    except TypeError as exc:
+        raise ValueError("Provide a transformation name or a nonempty sequence of names.") from exc
+    codes = tuple(dict.fromkeys(_transformation_code(name) for name in values))
+    if not codes:
+        raise ValueError("Provide at least one transformation.")
+    return codes
+
+
+def _twice_pivot(pivot, description: str) -> int:
+    if isinstance(pivot, Integral) and not isinstance(pivot, (bool, np.bool_)):
+        return 2 * int(pivot)
+    if isinstance(pivot, (Real, Decimal)) and not isinstance(pivot, (bool, np.bool_)):
+        try:
+            numerator, denominator = pivot.as_integer_ratio()
+        except (OverflowError, ValueError):
+            pass
+        else:
+            doubled, remainder = divmod(2 * numerator, denominator)
+            if remainder == 0:
+                return doubled
+    raise ValueError(f"{description} pivot must be a pitch name or a finite integer or half-integer.")
+
+
+def _chroma_pivot(pivot) -> int:
+    """Return twice the pitch-class pivot, wrapping the pivot modulo 12."""
+    if isinstance(pivot, str):
+        from .analysis_utils import name_to_midi
+
+        note = pivot.strip()
+        midi = name_to_midi(f"{note}4") if (
+            1 <= len(note) <= 2 and note[0].upper() in "ABCDEFG"
+            and (len(note) == 1 or note[1] in "#b♯♭")
+        ) else None
+        if midi is None:
+            raise ValueError("Chroma pivot must be a pitch-class name such as 'C' or 'Db'.")
+        return (2 * midi) % 24
+    return _twice_pivot(pivot, "Chroma") % 24
+
+
+def _reverse_ternary_events(grid: np.ndarray) -> np.ndarray:
+    width = grid.shape[1]
+    result = grid[:, ::-1].copy()
+    for values, reversed_values in zip(grid, result):
+        # A note's end is the next cell that is not a continuation.
+        boundaries = np.r_[np.flatnonzero(values != 1), width]
+        onsets = values[boundaries[:-1]] == 2
+        reversed_values[width - 1 - boundaries[:-1][onsets]] = 1
+        reversed_values[width - boundaries[1:][onsets]] = 2
+    return result
+
+
+def transform_kernel(
+    arr: np.ndarray,
+    transformation: str = "P",
+    *,
+    representation: str = "midi",
+    row_order: str = "low_to_high",
+    pivot: Optional[Union[float, str]] = None,
+    encoding: str = "auto",
+) -> np.ndarray:
+    """Transform a pitch × time kernel while preserving its shape and dtype.
+
+    Parameters
+    ----------
+    arr : numpy.ndarray
+        Two-dimensional numeric grid with pitch rows and time columns.
+    transformation : {"P", "R", "I", "RI"}, default "P"
+        Prime (identity), retrograde, inversion, or retrograde inversion.
+        Names and codes are case-insensitive.
+    representation : {"midi", "chroma"}, default "midi"
+        MIDI reflects linear rows across their midpoint. Chroma uses twelve
+        rows and reflects pitch classes modulo 12.
+    row_order : {"low_to_high", "high_to_low"}, default "low_to_high"
+        Order of pitch classes. The first ascending chroma row is C.
+    pivot : float, str or None, default None
+        Chroma inversion requires an explicit pitch-class name (such as
+        "C" or "D♭") or an integer or half-integer axis. A supplied chroma
+        pivot is validated for every transformation. Raw MIDI grids have
+        no absolute pitch labels and use the midpoint of their rows.
+    encoding : {"auto", "binary", "raw", "ternary"}, default "auto"
+        Ternary grids use 0 for silence, 1 for sustain and 2 for onset.
+        Retrograde preserves each event's onset, including consecutive
+        notes on the same row. Cropped leading sustains (1 without an
+        opening 2) stay sustains rather than fabricating an onset, so a
+        leading sustain immediately preceding an onset merges onto that
+        reversed note. "auto" detects ternary grids that contain a 2.
+        "binary" and "raw" reverse time columns directly.
+
+    Returns
+    -------
+    numpy.ndarray
+        Independent transformed array with the same shape and dtype.
+    """
+    code = _transformation_code(transformation)
+    if representation not in ("midi", "chroma"):
+        raise ValueError("representation must be 'midi' or 'chroma'.")
+    if row_order not in ("low_to_high", "high_to_low"):
+        raise ValueError("row_order must be 'low_to_high' or 'high_to_low'.")
+    if encoding not in ("auto", "binary", "raw", "ternary"):
+        raise ValueError("encoding must be 'auto', 'binary', 'raw', or 'ternary'.")
+    grid = np.asarray(arr)
+    if grid.ndim != 2 or grid.dtype.kind not in "biuf":
+        raise ValueError("arr must be a 2D numeric grid.")
+
+    if representation == "midi":
+        if pivot is not None:
+            raise ValueError("Raw MIDI arrays have no pitch-axis labels. Use pivot with chroma or a MIDI query bundle.")
+        if "I" in code:
+            grid = grid[::-1]
+    else:
+        if grid.shape[0] != 12:
+            raise ValueError("Chroma transformation requires 12 pitch-class rows.")
+        axis = _chroma_pivot(pivot) if pivot is not None else None
+        if "I" in code:
+            if axis is None:
+                raise ValueError("Chroma inversion requires an explicit pitch-class pivot, such as 'C', 0 or 0.5.")
+            pcs = np.arange(12)
+            if row_order == "high_to_low":
+                pcs = 11 - pcs
+            source_pcs = (axis - pcs) % 12
+            source_rows = 11 - source_pcs if row_order == "high_to_low" else source_pcs
+            grid = grid[source_rows]
+
+    ternary = encoding == "ternary" or (encoding == "auto" and (grid == 2).any())
+    if ternary and not np.isin(grid, (0, 1, 2)).all():
+        if encoding == "ternary":
+            raise ValueError("Ternary grids must contain only 0, 1, or 2.")
+        ternary = False
+    if "R" in code:
+        if ternary:
+            return _reverse_ternary_events(grid)
+        grid = grid[:, ::-1]
+    return grid.copy()
 
 
 def _augmentation_options(method, pitch_mode, time_mode, rounding):
@@ -1005,6 +1163,10 @@ def run_pattern_search(
     kernel_time_mode: str = "resample",
     kernel_rounding: str = "nearest",
     kernel_row_order: Optional[str] = None,
+    kernel_transformations: Sequence[str] = ("P",),
+    kernel_representation: str = "midi",
+    kernel_inversion_pivot: Optional[Union[float, str]] = None,
+    kernel_encoding: str = "auto",
     binarize_scaled_kernel: bool = True,
     binarize_threshold: float = 0.5,
     share_y_scaling: bool = True,
@@ -1040,6 +1202,23 @@ def run_pattern_search(
     in the host. Precision, IoU (Jaccard), F1 (Dice), and Tversky also account
     for extra host weight. Tversky weights missing cells by ``tversky_alpha``
     and extra cells by ``tversky_beta``.
+
+    Parameters
+    ----------
+    kernel_transformations : sequence of str or str, default ("P",)
+        Ordered variants chosen from prime, retrograde, inversion and
+        retrograde inversion. Transformations run before resizing.
+    kernel_representation : {"midi", "chroma"}, default "midi"
+        Pitch geometry used by :func:`transform_kernel`.
+    kernel_inversion_pivot : float, str or None, default None
+        Explicit pitch-class name or integer/half-integer pivot required
+        for chroma inversion. MIDI grids reflect across their row midpoint.
+        For bare NumPy chroma arrays, pass ``kernel_row_order="high_to_low"``
+        when row 0 is B; omitting ``kernel_row_order`` assumes ``"low_to_high"``.
+    kernel_encoding : {"auto", "binary", "raw", "ternary"}, default "auto"
+        Passed to :func:`transform_kernel`. Use ``"raw"`` to reverse weighted
+        kernels whose values happen to lie in ``{0, 1, 2}`` without ternary
+        onset relocation when ``binarize_scaled_kernel=False``.
     """
     padding = _normalize_padding(padding)
     selected_metrics = _validate_metrics(metrics_to_run)
@@ -1073,6 +1252,17 @@ def run_pattern_search(
     if _SET_METRICS.intersection(selected_metrics):
         _validate_set_grids(matrix, kernel_array)
 
+    transforms = _normalize_transformations(kernel_transformations)
+    default_transform = (transforms == ("P",) and kernel_representation == "midi"
+                         and kernel_inversion_pivot is None)
+    transformed = {
+        code: transform_kernel(
+            kernel_array, code, representation=kernel_representation,
+            row_order=kernel_row_order or "low_to_high", pivot=kernel_inversion_pivot,
+            encoding=kernel_encoding,
+        )
+        for code in transforms
+    }
     scale_variants = build_scale_variants(list(kernel_scale_axes), list(kernel_scale_factors))
 
     all_results: Dict[str, Dict[str, pd.DataFrame]] = {}
@@ -1083,7 +1273,8 @@ def run_pattern_search(
     shared_bounds: Dict[str, List[float]] = {m: [np.inf, -np.inf] for m in selected_metrics}
     deferred_plots: List[Dict[str, object]] = []
 
-    for variant in scale_variants:
+    share_scale = bool(share_y_scaling) and len(scale_variants) * len(transformed) > 1
+    for code, variant in product(transformed, scale_variants):
         scale_y = float(variant['scale_y'])
         scale_x = float(variant['scale_x'])
         variant_key = str(variant['label'])
@@ -1098,8 +1289,12 @@ def run_pattern_search(
             kernel_row_order is not None and scale_y != 1.0 and kernel_pitch_mode != "fixed"
         ):
             variant_key += f", row_order={kernel_row_order}"
+        if not default_transform:
+            variant_key += f", transform={code}"
+            if kernel_representation == "chroma" and "I" in code:
+                variant_key += f", pivot={kernel_inversion_pivot}"
         scaled_kernel = resize_kernel(
-            kernel_array, scale_y, scale_x, method=kernel_resize_method,
+            transformed[code], scale_y, scale_x, method=kernel_resize_method,
             pitch_mode=kernel_pitch_mode, time_mode=kernel_time_mode,
             rounding=kernel_rounding, row_order=kernel_row_order,
         )
@@ -1129,10 +1324,11 @@ def run_pattern_search(
 
         for metric_key in selected_metrics:
             metric_label = _METRIC_LABELS[metric_key]
+            if not default_transform:
+                metric_label += f" ({variant_key})"
             data = metric_arrays[metric_key]
             threshold = None if plot_thresholds is None else plot_thresholds.get(metric_key)
 
-            share_scale = bool(share_y_scaling) and len(scale_variants) > 1
             if share_scale:
                 masked = apply_threshold(data, threshold)
                 if np.isfinite(masked).any():
@@ -1181,7 +1377,7 @@ def run_pattern_search(
             last_conv_raw_df = pd.DataFrame(conv_raw, index=row_index, columns=col_index)
 
     # Deferred plots with shared color scale
-    if bool(share_y_scaling) and len(scale_variants) > 1 and deferred_plots:
+    if deferred_plots:
         final_bounds: Dict[str, Tuple[float, float]] = {}
         for m, (lo, hi) in shared_bounds.items():
             if np.isfinite(lo) and np.isfinite(hi) and lo < hi:

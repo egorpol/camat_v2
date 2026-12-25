@@ -59,7 +59,7 @@ def plots(monkeypatch):
 
 def test_statistics_exports_match_package():
     names = {name for name, (module, _) in camat._LAZY_ATTRS.items() if module == "analysis_utils"}
-    assert len(au.__all__) == len(names) == 21
+    assert len(au.__all__) == len(names) == 25
     assert set(au.__all__) == names
     for name in names:
         assert getattr(au, name) is getattr(camat, name)
@@ -544,6 +544,14 @@ def test_transition_normalization_precedes_top_k(mode, expected):
     assert pitch.index.tolist() == pitch.columns.tolist() == ["C4", "G4"]
     assert pitch.loc["C4", "G4"] == pytest.approx(expected)
     assert pc.shape == (12, 12) and pc.loc["C", "G"] == pytest.approx(expected)
+    built = au.build_successive_pitch_transitions(df, normalize=mode, max_pitches=2)
+    assert_frame_equal(built["pitch_matrix"], pitch)
+    assert_frame_equal(built["pc_matrix"], pc)
+    assert built["transition_count"] == 5
+    assert built["pitch_counts"].index.tolist() == ["C4", "E4", "G4"]
+    assert built["pitch_counts"].loc["C4", "E4"] == 1
+    assert built["pitch_counts"].loc["C4", "G4"] == built["pc_counts"].loc["C", "G"] == 2
+    assert np.issubdtype(built["pc_counts"].to_numpy().dtype, np.integer)
 
 
 @pytest.mark.parametrize("mode", [False, None, "count"])
@@ -556,6 +564,190 @@ def test_transition_counts_and_deterministic_pitch_limits(mode):
     assert pitch.index.tolist() == pitch.columns.tolist() == ["C4", "E4"]
     assert pitch.loc["C4", "E4"] == pc.loc["C", "E"] == 1
     assert all(pd.api.types.is_integer_dtype(dtype) for dtype in [*pitch.dtypes, *pc.dtypes])
+
+
+@pytest.mark.parametrize(("df", "message"), [
+    (pd.DataFrame(), "Empty selection"),
+    (notes([0, 1], [1, 1], [np.nan, np.nan]), "No valid onset/MIDI rows"),
+    (notes([0], [1], [60]), "Not enough notes"),
+])
+def test_transition_builder_is_silent_and_display_keeps_empty_diagnostics(df, message, capsys):
+    result = au.build_successive_pitch_transitions(df)
+    assert result == dict(pitch_matrix=None, pc_matrix=None, pitch_counts=None, pc_counts=None,
+                          transition_count=0)
+    assert capsys.readouterr().out == ""
+    shown, = au.display_successive_pitch_transition_heatmaps(df, source_labels=["test"], backend="none")
+    assert shown == dict(label="test", pitch_matrix=None, pc_matrix=None)
+    assert message in capsys.readouterr().out
+
+
+def test_transition_builder_preserves_normalization_validation_and_alias_precedence():
+    df = notes([0, 1, 2], [1, 1, 1], [60, 60, 62])
+    with pytest.raises(ValueError, match="Unsupported normalize"):
+        au.build_successive_pitch_transitions(df, normalize="invalid")
+    built = au.build_successive_pitch_transitions(df, normalize="invalid", normalize_rows=True)
+    assert built["pitch_counts"].loc["C4", "D4"] == 1
+    assert built["pitch_matrix"].loc["C4", "D4"] == 0.5
+
+
+@pytest.mark.parametrize("values", [
+    [6, 6, 0, 0], np.array([3, 3, 0, 0]), pd.Series([1, 1, 0, 0]),
+    {"C": 1, "D": 1, "E": 0, "F": 0},
+    pd.DataFrame({"Pitch": ["C", "D", "E", "F"], "count": [1, 1, 0, 0], "other": 1}),
+])
+def test_shannon_entropy_uses_supplied_bins_and_log_base(values):
+    result = au.shannon_entropy(values)
+    assert result["entropy"] == pytest.approx(1)
+    assert result["max_entropy"] == pytest.approx(2)
+    assert result["normalized_entropy"] == pytest.approx(0.5)
+    assert result["perplexity"] == pytest.approx(2)
+    assert result["observed_categories"] == 2 and result["support_size"] == 4
+    in_nats = au.shannon_entropy(values, base=math.e, support_size=2)
+    assert in_nats["entropy"] == pytest.approx(math.log(2))
+    assert in_nats["normalized_entropy"] == pytest.approx(1)
+    assert in_nats["perplexity"] == pytest.approx(2)
+
+
+def test_shannon_entropy_empty_constant_and_custom_values():
+    for values, size in [([], 0), ([0] * 12, 12), (pd.DataFrame({"count": []}), 0)]:
+        result = au.shannon_entropy(values)
+        assert all(math.isnan(result[key]) for key in ("entropy", "normalized_entropy", "perplexity"))
+        assert result["support_size"] == size
+        assert result["observed_categories"] == result["total_weight"] == 0
+    assert au.shannon_entropy([], support_size=8)["max_entropy"] == pytest.approx(3)
+    constant = au.shannon_entropy(pd.DataFrame({"PC": ["D"], "custom": [4]}))
+    assert math.copysign(1, constant["entropy"]) == 1
+    assert constant["entropy"] == constant["normalized_entropy"] == 0
+    assert constant["perplexity"] == 1 and constant["total_weight"] == 4
+    assert au.shannon_entropy(pd.DataFrame({"count": [1, 1], "freq": [8, 0]}),
+                              value_column="freq")["entropy"] == 0
+    assert au.shannon_entropy([1e308, 1e308])["entropy"] == 1
+
+
+@pytest.mark.parametrize("base", [0, -1, 0.5, 1, np.nan, np.inf, "unknown"])
+def test_information_helpers_reject_invalid_log_bases(base):
+    for fn, args in [(au.shannon_entropy, ([1],)), (au.markov_transition_entropy, ([[1]],)),
+                     (au.jensen_shannon_divergence, ([1], [1]))]:
+        with pytest.raises(ValueError, match="base"):
+            fn(*args, base=base)
+
+
+@pytest.mark.parametrize("bad_weight", [-1, np.nan, np.inf, -np.inf, 1j])
+def test_information_helpers_reject_invalid_weights(bad_weight):
+    for fn, args in [(au.shannon_entropy, ([bad_weight],)), (au.markov_transition_entropy, ([[bad_weight]],)),
+                     (au.jensen_shannon_divergence, ([1], [bad_weight]))]:
+        with pytest.raises(ValueError, match="finite, nonnegative"):
+            fn(*args)
+
+
+@pytest.mark.parametrize("size", [0, 1, 2.5, True, np.inf])
+def test_entropy_helpers_validate_explicit_support(size):
+    with pytest.raises(ValueError, match="support_size"):
+        au.shannon_entropy([1, 1, 0], support_size=size)
+    with pytest.raises(ValueError, match="support_size"):
+        au.markov_transition_entropy([[1, 1, 0]], support_size=size)
+
+
+def test_markov_weights_use_outgoing_counts_and_align_by_label():
+    counts = pd.DataFrame([[2, 2, 0], [0, 0, 1], [0, 0, 0]], index=["C", "D", "E"])
+    result = au.markov_transition_entropy(counts)
+    assert result["active_states"] == 2 and result["total_transitions"] == 5
+    assert result["support_size"] == 3
+    np.testing.assert_array_equal(result["row_entropies"], [1, 0, np.nan])
+    np.testing.assert_allclose(result["state_weights"], [0.8, 0.2, 0])
+    assert result["entropy_rate"] == pytest.approx(0.8)
+    assert result["perplexity"] == pytest.approx(2 ** 0.8)
+    assert result["state_weights"].index.equals(counts.index)
+    assert au.markov_transition_entropy(counts / 5)["entropy_rate"] == pytest.approx(0.8)
+    row_normalized = counts.div(counts.sum(axis=1).replace(0, 1), axis=0)
+    for matrix, weighting in [(row_normalized, "empirical"), (counts, "uniform")]:
+        assert au.markov_transition_entropy(matrix, stationary_weights=weighting)["entropy_rate"] == 0.5
+    for weights in [{"D": 3, "C": 1}, pd.Series({"D": 3, "C": 1}), [1, 3, 0]]:
+        weighted = au.markov_transition_entropy(counts, stationary_weights=weights)
+        assert weighted["entropy_rate"] == 0.25
+        np.testing.assert_array_equal(weighted["state_weights"], [0.25, 0.75, 0])
+    for weights in [{"E": 1}, {"unknown": 1}, [], [0, 0, 0], [-1, 1, 0], "unknown"]:
+        with pytest.raises(ValueError, match="stationary_weights"):
+            au.markov_transition_entropy(counts, stationary_weights=weights)
+
+
+def test_markov_stationary_handles_periodicity_and_differs_from_empirical_weighting():
+    cycle = [[0, 17, 0], [0, 0, 3], [1, 0, 0]]
+    periodic = au.markov_transition_entropy(cycle, stationary_weights="stationary")
+    np.testing.assert_allclose(periodic["state_weights"], [1 / 3] * 3)
+    assert periodic["entropy_rate"] == 0
+    chain = np.array([[1, 1], [1, 3]])
+    result = au.markov_transition_entropy(chain, stationary_weights="stationary")
+    np.testing.assert_allclose(result["state_weights"], [1 / 3, 2 / 3])
+    assert result["entropy_rate"] == pytest.approx((1 + 2 * au.shannon_entropy([1, 3])["entropy"]) / 3)
+    transient = au.markov_transition_entropy([[0, 1], [0, 1]], stationary_weights="stationary")
+    np.testing.assert_allclose(transient["state_weights"], [0, 1], atol=1e-12)
+    inactive = au.markov_transition_entropy(np.diag([1, 0]), stationary_weights="stationary")
+    np.testing.assert_array_equal(inactive["state_weights"], [1, 0])
+    slow = au.markov_transition_entropy([[1, 1e-20], [2e-20, 1]], stationary_weights="stationary")
+    np.testing.assert_allclose(slow["state_weights"], [2 / 3, 1 / 3])
+
+
+@pytest.mark.parametrize(("values", "message"), [
+    ([[1, 1]], "square"),
+    ([[0, 1], [0, 0]], "dangling"),
+    (np.eye(3), "ambiguous"),
+    (np.zeros((2, 2)), "at least one active"),
+    (pd.DataFrame([[1, 2], [3, 4]], index=["C", "D"], columns=["D", "C"]), "identical row and column labels"),
+])
+def test_markov_stationary_rejects_invalid_or_ambiguous_chains(values, message):
+    with pytest.raises(ValueError, match=message):
+        au.markov_transition_entropy(values, stationary_weights="stationary")
+
+
+@pytest.mark.parametrize("matrix", [np.zeros((0, 3)), np.zeros((2, 0)), np.zeros((2, 3))])
+def test_markov_empty_and_zero_transition_matrices(matrix):
+    result = au.markov_transition_entropy(matrix)
+    assert all(math.isnan(result[key]) for key in ("entropy_rate", "normalized_entropy_rate", "perplexity"))
+    assert result["active_states"] == result["total_transitions"] == 0
+    assert result["support_size"] == matrix.shape[1]
+    assert len(result["state_weights"]) == matrix.shape[0]
+    assert result["row_entropies"].isna().all()
+    assert (result["state_weights"] == 0).all()
+
+
+def test_jensen_shannon_labeled_alignment_and_units():
+    p = pd.DataFrame({"Pitch": ["G", "C", "D"], "count_raw": [0, 3, 1], "count": [0, .75, .25]})
+    q = pd.Series({"E": 2, "D": 2})
+    result = au.jensen_shannon_divergence(p, q)
+    positional = au.jensen_shannon_divergence([.75, .25, 0], [0, .5, .5])
+    assert result == pytest.approx(positional)
+    assert result == pytest.approx(au.jensen_shannon_divergence(q, p))
+    assert result["shared_categories"] == 1 and result["union_categories"] == 3
+    assert au.jensen_shannon_divergence(p, {"D": 5, "C": 15})["divergence"] == 0
+    disjoint = au.jensen_shannon_divergence({"C": 7}, {"D": 1}, base=math.e)
+    assert disjoint["divergence"] == pytest.approx(math.log(2))
+    assert disjoint["distance"] == pytest.approx(math.sqrt(math.log(2)))
+    assert disjoint["normalized_divergence"] == disjoint["normalized_distance"] == 1
+    custom = pd.DataFrame({"labels": ["C", "D"], "weights": [3, 1], "irrelevant": [8, 9]})
+    assert au.jensen_shannon_divergence(custom, {"D": 1, "C": 3}, value_column="weights",
+                                       label_column="labels")["distance"] == 0
+    indexed = pd.DataFrame({"amount": [1, 3]}, index=["D", "C"])
+    assert au.jensen_shannon_divergence(indexed, p)["distance"] == 0
+    iv_a, _ = au.melodic_interval_distribution(notes([0, 1, 2], [1, 1, 1], [60, 62, 64]))
+    iv_b, _ = au.melodic_interval_distribution(notes([0, 1, 2], [1, 1, 1], [60, 62, 60]))
+    iv_jsd = au.jensen_shannon_divergence(iv_a, iv_b)
+    assert iv_jsd["shared_categories"] == 1 and iv_jsd["union_categories"] == 2
+    assert iv_jsd["divergence"] == pytest.approx(au.jensen_shannon_divergence([1, 0], [0.5, 0.5])["divergence"])
+
+
+@pytest.mark.parametrize(("p", "q", "message"), [
+    ([], [], "nonzero length"), ([1], [1, 2], "same nonzero length"),
+    ({"C": 1}, [1], "labeled"), ({"C": 0}, {"C": 1}, "positive total weight"),
+    (pd.Series([1, 1], index=["C", "C"]), {"C": 1}, "unique"),
+    (pd.DataFrame({"onset_within_measure": [1, 1], "meter_group": ["2/4", "3/4"], "count": [2, 1]}),
+     {1: 1}, "unique"),
+    (pd.DataFrame({"amount": [1], "weight": [2]}), {1: 1}, "value_column"),
+    (pd.DataFrame({"count": [1], "foo": ["C"], "bar": ["D"]}), {1: 1}, "label_column"),
+])
+def test_jensen_shannon_rejects_ambiguous_or_empty_distributions(p, q, message):
+    with pytest.raises(ValueError, match=message):
+        au.jensen_shannon_divergence(p, q)
 
 
 @pytest.mark.parametrize(("color", "expected"), [
@@ -676,6 +868,40 @@ def test_bach_reference_pickup_split_bar_and_logical_duration(bach_result):
     assert col == "Logical Duration"
     assert (logical[col] * logical["count"]).sum() == pytest.approx(192.0)
     assert df["Duration"].sum() == pytest.approx(191.0)
+
+
+def test_bach_soprano_and_bass_entropy_benchmarks(bach_result):
+    df = bach_result["df_pitch"]
+    soprano = df[df["Voice"] == "P1 - Voice 1"]
+    bass = df[df["Voice"] == "P2 - Voice 2"]
+    pitches, _ = au.build_pitch_counts(soprano, axis_option="pitch")
+    soprano_pc, *_ = au.build_pitch_class_distributions(soprano)
+    bass_pc, *_ = au.build_pitch_class_distributions(bass)
+    for stats, expected in [
+        (au.shannon_entropy(pitches), (52, 9, 9, 2.831202, 0.893145, 7.116669)),
+        (au.shannon_entropy(soprano_pc, support_size=12), (52, 8, 12, 2.619288, 0.730632, 6.144466)),
+        (au.shannon_entropy(bass_pc, support_size=12), (61, 8, 12, 2.799054, 0.780777, 6.959842)),
+    ]:
+        keys = ("total_weight", "observed_categories", "support_size", "entropy", "normalized_entropy", "perplexity")
+        assert tuple(stats[key] for key in keys) == pytest.approx(expected, abs=5e-7, rel=0)
+
+    comparison = au.jensen_shannon_divergence(soprano_pc, bass_pc)
+    assert (comparison["shared_categories"], comparison["union_categories"]) == (7, 9)
+    assert (comparison["divergence"], comparison["distance"]) == pytest.approx(
+        (0.114511, 0.338394), abs=5e-7, rel=0,
+    )
+
+    transitions = au.build_successive_pitch_transitions(soprano)
+    assert transitions["transition_count"] == 51
+    for counts, expected in [
+        (transitions["pitch_counts"], (9, 9, 1.199693, 0.378461, 2.296908)),
+        (transitions["pc_counts"], (8, 12, 1.234773, 0.344431, 2.353443)),
+    ]:
+        assert counts.shape == (expected[1], expected[1])
+        rate = au.markov_transition_entropy(counts)
+        assert rate["total_transitions"] == 51
+        keys = ("active_states", "support_size", "entropy_rate", "normalized_entropy_rate", "perplexity")
+        assert tuple(rate[key] for key in keys) == pytest.approx(expected, abs=5e-7, rel=0)
 
 
 def test_buxtehude_opening_seven_bars_keep_their_own_meter_and_downbeats():

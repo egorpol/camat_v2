@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Standalone transition and information-theoretic statistics in
+  `camat.analysis_utils` (re-exported at top level `camat`):
+  `build_successive_pitch_transitions`, `shannon_entropy` (Shannon entropy,
+  normalized entropy, perplexity), `markov_transition_entropy` (empirical,
+  uniform, stationary, and explicit row weights), and
+  `jensen_shannon_divergence` (with label alignment for CAMAT distribution
+  tables).
+- Ternary-ready retrograde and inversion pattern search: `transform_kernel` in
+  `camat.pattern_search` (re-exported at top level `camat`) with ternary-safe
+  `0/1/2` onset-run reversal and explicit chroma inversion pivots, plus
+  `kernel_transformations`/`kernel_representation`/`kernel_inversion_pivot`/
+  `kernel_encoding` in `run_pattern_search` and `transformations`/
+  `inversion_pivot` in `camat.binary_query.search_binary_query` and its
+  plotting helpers.
 - Bundled v1 recording manifest JSON Schemas
   (`camat/schemas/recording.schema.json` and
   `camat/schemas/recording-index.schema.json`), the "Recording manifests" guide

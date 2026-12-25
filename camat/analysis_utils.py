@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from itertools import groupby
+from numbers import Integral
 from typing import Optional, Tuple, Sequence, Mapping, Any, Union, Iterator
 
 import random
@@ -2136,6 +2137,17 @@ def check_monophonic_input(
     return result
 
 
+def _sequential_coordinates(notes, onset_candidates, midi_candidates):
+    onset_col = _first_existing_column(notes, onset_candidates)
+    midi_col = _first_existing_column(notes, midi_candidates)
+    if onset_col is None or midi_col is None:
+        raise ValueError("Need onset and MIDI columns for sequential analysis.")
+    _validate_sequential_onset(notes, onset_col)
+    onset = pd.to_numeric(notes[onset_col], errors="coerce")
+    midi = pd.to_numeric(notes[midi_col], errors="coerce")
+    return onset_col, onset, midi, np.isfinite(onset) & np.isfinite(midi)
+
+
 def _prepare_sequential_notes(
     notes: pd.DataFrame,
     *,
@@ -2152,12 +2164,7 @@ def _prepare_sequential_notes(
     max_gap: Optional[float],
     overlap_tolerance: float,
 ) -> Tuple[Optional[pd.DataFrame], Optional[str], Optional[float]]:
-    onset_col = _first_existing_column(notes, onset_candidates)
-    midi_col = _first_existing_column(notes, midi_candidates)
-    if onset_col is None or midi_col is None:
-        raise ValueError("Need onset and MIDI columns for sequential analysis.")
-    _validate_sequential_onset(notes, onset_col)
-
+    onset_col, onset, midi, valid = _sequential_coordinates(notes, onset_candidates, midi_candidates)
     duration_col = _first_valid_duration_column(notes, duration_candidates)
     voice_col = _first_existing_column(notes, voice_candidates) if by_voice else None
     if not math.isfinite(overlap_tolerance) or overlap_tolerance < 0:
@@ -2170,9 +2177,8 @@ def _prepare_sequential_notes(
 
     work = notes.copy()
     work["_orig_pos"] = np.arange(len(work))
-    work["_onset"] = pd.to_numeric(work[onset_col], errors="coerce")
-    work["_midi"] = pd.to_numeric(work[midi_col], errors="coerce")
-    valid = np.isfinite(work["_onset"]) & np.isfinite(work["_midi"])
+    work["_onset"] = onset
+    work["_midi"] = midi
     if not valid.any():
         return None, voice_col, gap_limit
     work = work.loc[valid].copy()
@@ -2550,6 +2556,169 @@ def display_melodic_interval_distribution(
     return per_source_counts
 
 
+def _transition_normalization_mode(
+    normalize: Union[bool, str, None], normalize_rows: Optional[bool],
+) -> Union[bool, str, None]:
+    if normalize_rows is True:
+        return "row"
+    if normalize_rows is False:
+        return "count"
+    return normalize
+
+
+def _normalize_transition_matrix(mat: pd.DataFrame, mode: Union[bool, str, None]) -> pd.DataFrame:
+    if mode is True:
+        m = "row"
+    elif mode is False or mode is None:
+        m = "count"
+    else:
+        m = str(mode).strip().lower()
+    if m in ("count", "counts", "none", ""):
+        return mat
+    if mat.empty:
+        return mat
+    if m in ("row", "rows", "rowwise"):
+        mat_float = mat.astype(float)
+        denom = mat_float.sum(axis=1).astype(float).replace(0.0, float("nan"))
+        return mat_float.div(denom, axis=0).fillna(0.0)
+    if m in ("column", "columns", "col", "cols", "colwise", "columnwise"):
+        mat_float = mat.astype(float)
+        denom = mat_float.sum(axis=0).astype(float).replace(0.0, float("nan"))
+        return mat_float.div(denom, axis=1).fillna(0.0)
+    if m in ("all", "global", "total"):
+        mat_float = mat.astype(float)
+        total = float(mat_float.values.sum())
+        return (mat_float / total) if total > 0 else mat_float * 0.0
+    raise ValueError(
+        "Unsupported normalize="
+        f"{mode!r}. Use False/None/'count', True/'row', 'column', or 'all'."
+    )
+
+
+def build_successive_pitch_transitions(
+    notes: pd.DataFrame,
+    *,
+    label: str = "selection",
+    onset_candidates: Sequence[str] = ("Global Onset", "Onset", "global_onset", "Local Onset", "local_onset"),
+    duration_candidates: Sequence[str] = _SEQUENTIAL_DURATION_COLUMNS,
+    midi_candidates: Sequence[str] = ("MIDI", "midi"),
+    voice_candidates: Sequence[str] = ("Voice", "voice"),
+    by_voice: bool = True,
+    normalize: Union[bool, str, None] = False,
+    normalize_rows: Optional[bool] = None,
+    require_monophonic: bool = True,
+    include_grace_notes: bool = False,
+    drop_tied_continuations: bool = True,
+    break_on_rest: bool = False,
+    max_gap: Optional[float] = None,
+    overlap_tolerance: float = 1e-5,
+    max_pitches: Optional[int] = None,
+) -> dict[str, Any]:
+    """Build absolute-pitch and pitch-class bigrams without plotting.
+
+    Parameters
+    ----------
+    notes : pandas.DataFrame
+        Note events with onset and MIDI columns.
+    label : str, default "selection"
+        Selection label used in monophony errors.
+    onset_candidates, duration_candidates, midi_candidates, voice_candidates : sequence of str
+        Columns to try, in priority order, for each input field.
+    by_voice : bool, default True
+        Pair notes within each voice when a voice column is available.
+    normalize : bool, str or None, default False
+        False, None or "count" returns counts. True or "row" conditions on
+        the previous pitch. "column" conditions on the next pitch. "all"
+        divides by the total number of transitions. Empty margins stay zero.
+    normalize_rows : bool or None, default None
+        When supplied, overrides `normalize` with row probabilities (True)
+        or counts (False).
+    require_monophonic : bool, default True
+        Verify each analyzed stream is monophonic, using note durations.
+    include_grace_notes : bool, default False
+        Include grace notes when forming pairs.
+    drop_tied_continuations : bool, default True
+        Exclude the continuation and end events of tied notes.
+    break_on_rest : bool, default False
+        Exclude pairs separated by silence unless `max_gap` allows it.
+    max_gap : float or None, default None
+        Largest allowed gap in quarter lengths. Requires durations.
+    overlap_tolerance : float, default 1e-5
+        Tolerance in quarter lengths for gaps and overlaps.
+    max_pitches : int or None, default None
+        Positive limit on the displayed pitch axes, ranked by incoming plus
+        outgoing counts. Slicing follows normalization.
+
+    Returns
+    -------
+    dict
+        `pitch_matrix` and `pc_matrix` use the requested normalization.
+        `pitch_counts` and `pc_counts` retain the full integer counts.
+        Rows are previous pitches, columns are next pitches, and both axes
+        use pitch names. Pitch-class matrices include all twelve classes.
+        When no pairs exist, all four matrices are None and
+        `transition_count` is zero.
+    """
+    empty = dict(pitch_matrix=None, pc_matrix=None, pitch_counts=None, pc_counts=None,
+                 transition_count=0)
+    if notes is None or len(notes) == 0:
+        return empty
+
+    work, voice_col, gap_limit = _prepare_sequential_notes(
+        notes,
+        label=label,
+        onset_candidates=onset_candidates,
+        duration_candidates=duration_candidates,
+        midi_candidates=midi_candidates,
+        voice_candidates=voice_candidates,
+        by_voice=by_voice,
+        require_monophonic=require_monophonic,
+        include_grace_notes=include_grace_notes,
+        drop_tied_continuations=drop_tied_continuations,
+        break_on_rest=break_on_rest,
+        max_gap=max_gap,
+        overlap_tolerance=overlap_tolerance,
+    )
+    if work is None:
+        return empty
+    previous, following = _sequential_note_pairs(
+        work, voice_col=voice_col, gap_limit=gap_limit, overlap_tolerance=overlap_tolerance,
+    )
+    if not previous:
+        return empty
+
+    prev_m = pd.Series(previous).round().astype(int)
+    next_m = pd.Series(following).round().astype(int)
+    midis = sorted(set(prev_m) | set(next_m))
+    pitches = [midi_to_name(midi) or str(midi) for midi in midis]
+    pitch_counts = pd.crosstab(prev_m, next_m).reindex(index=midis, columns=midis, fill_value=0)
+    pitch_counts.index = pitches
+    pitch_counts.columns = pitches
+
+    pc_counts = pd.crosstab(prev_m % 12, next_m % 12).reindex(
+        index=range(12), columns=range(12), fill_value=0,
+    )
+    pc_counts.index = _PC_TO_NOTE
+    pc_counts.columns = _PC_TO_NOTE
+
+    mode = _transition_normalization_mode(normalize, normalize_rows)
+    pitch_matrix = _normalize_transition_matrix(pitch_counts, mode)
+    pc_matrix = _normalize_transition_matrix(pc_counts, mode)
+    if max_pitches is not None:
+        try:
+            k = int(max_pitches)
+        except (TypeError, ValueError, OverflowError):
+            k = 0
+        if k > 0:
+            frequency = pitch_counts.sum(axis=0) + pitch_counts.sum(axis=1)
+            keep = frequency.sort_values(ascending=False, kind="stable").head(k).index
+            keep = pitch_counts.index[pitch_counts.index.isin(keep)]
+            pitch_matrix = pitch_matrix.loc[keep, keep]
+
+    return dict(pitch_matrix=pitch_matrix, pc_matrix=pc_matrix, pitch_counts=pitch_counts,
+                pc_counts=pc_counts, transition_count=len(previous))
+
+
 def display_successive_pitch_transition_heatmaps(
     source: Union[pd.DataFrame, Sequence[pd.DataFrame]],
     *,
@@ -2615,34 +2784,6 @@ def display_successive_pitch_transition_heatmaps(
         if isinstance(src, pd.DataFrame):
             return [src]
         return [df for df in src]
-
-    def _normalize_matrix(mat: pd.DataFrame, mode: Union[bool, str, None]) -> pd.DataFrame:
-        if mode is True:
-            m = "row"
-        elif mode is False or mode is None:
-            m = "count"
-        else:
-            m = str(mode).strip().lower()
-        if m in ("count", "counts", "none", ""):
-            return mat
-        if mat.empty:
-            return mat
-        if m in ("row", "rows", "rowwise"):
-            mat_float = mat.astype(float)
-            denom = mat_float.sum(axis=1).astype(float).replace(0.0, float("nan"))
-            return mat_float.div(denom, axis=0).fillna(0.0)
-        if m in ("column", "columns", "col", "cols", "colwise", "columnwise"):
-            mat_float = mat.astype(float)
-            denom = mat_float.sum(axis=0).astype(float).replace(0.0, float("nan"))
-            return mat_float.div(denom, axis=1).fillna(0.0)
-        if m in ("all", "global", "total"):
-            mat_float = mat.astype(float)
-            total = float(mat_float.values.sum())
-            return (mat_float / total) if total > 0 else mat_float * 0.0
-        raise ValueError(
-            "Unsupported normalize="
-            f"{mode!r}. Use False/None/'count', True/'row', 'column', or 'all'."
-        )
 
     def _bokeh_heatmap(
         mat: pd.DataFrame,
@@ -2798,23 +2939,12 @@ def display_successive_pitch_transition_heatmaps(
     else:
         labels = _guess_labels_for_dfs(dfs, default_prefix="Source")
     backend_opt = (backend or "bokeh").strip().lower()
-    if normalize_rows is True:
-        normalize_mode: Union[bool, str, None] = "row"
-    elif normalize_rows is False:
-        normalize_mode = "count"
-    else:
-        normalize_mode = normalize
+    normalize_mode = _transition_normalization_mode(normalize, normalize_rows)
 
     outputs: list[dict[str, Any]] = []
 
     for df, lbl in zip(dfs, labels):
-        if df is None or len(df) == 0:
-            print(f"=== Successive Pitch Transitions ({lbl}) ===")
-            print("Empty selection -> nothing to analyze.")
-            outputs.append({"label": lbl, "pitch_matrix": None, "pc_matrix": None})
-            continue
-
-        work, voice_col, gap_limit = _prepare_sequential_notes(
+        transitions = build_successive_pitch_transitions(
             df,
             label=lbl,
             onset_candidates=onset_candidates,
@@ -2822,57 +2952,26 @@ def display_successive_pitch_transition_heatmaps(
             midi_candidates=midi_candidates,
             voice_candidates=voice_candidates,
             by_voice=by_voice,
+            normalize=normalize_mode,
             require_monophonic=require_monophonic,
             include_grace_notes=include_grace_notes,
             drop_tied_continuations=drop_tied_continuations,
             break_on_rest=break_on_rest,
             max_gap=max_gap,
             overlap_tolerance=overlap_tolerance,
+            max_pitches=max_pitches,
         )
-        if work is None:
+        mat_pitch_named, mat_pc_named = transitions["pitch_matrix"], transitions["pc_matrix"]
+        if mat_pitch_named is None:
             print(f"=== Successive Pitch Transitions ({lbl}) ===")
-            print("No valid onset/MIDI rows after filtering.")
+            if df is None or len(df) == 0:
+                print("Empty selection -> nothing to analyze.")
+            elif not _sequential_coordinates(df, onset_candidates, midi_candidates)[-1].any():
+                print("No valid onset/MIDI rows after filtering.")
+            else:
+                print("Not enough notes to form successive transitions.")
             outputs.append({"label": lbl, "pitch_matrix": None, "pc_matrix": None})
             continue
-        previous, following = _sequential_note_pairs(
-            work, voice_col=voice_col, gap_limit=gap_limit, overlap_tolerance=overlap_tolerance,
-        )
-        if not previous:
-            print(f"=== Successive Pitch Transitions ({lbl}) ===")
-            print("Not enough notes to form successive transitions.")
-            outputs.append({"label": lbl, "pitch_matrix": None, "pc_matrix": None})
-            continue
-
-        prev_m = pd.Series(previous, name="prev_midi").round().astype(int)
-        next_m = pd.Series(following, name="next_midi").round().astype(int)
-        all_midis = sorted(set(prev_m) | set(next_m))
-        mat_pitch = pd.crosstab(prev_m, next_m).reindex(index=all_midis, columns=all_midis, fill_value=0)
-        frequency = mat_pitch.sum(axis=0) + mat_pitch.sum(axis=1)
-        mat_pitch = _normalize_matrix(mat_pitch, normalize_mode)
-        if max_pitches is not None:
-            try:
-                k = int(max_pitches)
-            except (TypeError, ValueError, OverflowError):
-                k = 0
-            if k > 0:
-                keep = sorted(frequency.sort_values(ascending=False, kind="stable").head(k).index)
-                mat_pitch = mat_pitch.loc[keep, keep]
-
-        def pitch_label(midi: int) -> str:
-            return midi_to_name(midi) or str(midi)
-
-        mat_pitch_named = mat_pitch.rename(index=pitch_label, columns=pitch_label)
-        mat_pitch_named.index.name = None
-        mat_pitch_named.columns.name = None
-
-        # Pitch class matrix
-        prev_pc = (prev_m % 12).astype(int)
-        next_pc = (next_m % 12).astype(int)
-        mat_pc = pd.crosstab(prev_pc, next_pc).reindex(index=list(range(12)), columns=list(range(12)), fill_value=0)
-        mat_pc_named = mat_pc.copy()
-        mat_pc_named.index = [_PC_TO_NOTE[i] for i in range(12)]
-        mat_pc_named.columns = [_PC_TO_NOTE[i] for i in range(12)]
-        mat_pc_named = _normalize_matrix(mat_pc_named, normalize_mode)
 
         print(f"=== Successive Pitch Transitions ({lbl}) ===")
         if show_table:
@@ -3753,6 +3852,377 @@ def display_onset_position_histogram(
     return counts_by_label
 
 
+def _entropy_base(base: float) -> float:
+    try:
+        base = float(base)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("base must be finite and greater than 1.") from exc
+    if not math.isfinite(base) or base <= 1:
+        raise ValueError("base must be finite and greater than 1.")
+    return base
+
+
+def _entropy_support_size(support_size: Optional[int], default: int, observed: int) -> int:
+    if support_size is None:
+        return default
+    if (isinstance(support_size, (bool, np.bool_)) or not isinstance(support_size, Integral)
+            or support_size < max(1, observed)):
+        raise ValueError(f"support_size must be an integer >= {max(1, observed)}.")
+    return int(support_size)
+
+
+def _distribution_value_column(frame: pd.DataFrame, value_column: Optional[str]):
+    if value_column is None:
+        if "count" in frame.columns:
+            value_column = "count"
+        else:
+            numeric = frame.select_dtypes(include="number").columns
+            if len(numeric) != 1:
+                raise ValueError("Specify value_column when there is no count or unique numeric column.")
+            value_column = numeric[0]
+    if value_column not in frame or not isinstance(frame[value_column], pd.Series):
+        raise ValueError(f"value_column {value_column!r} must identify exactly one column.")
+    return value_column
+
+
+def _distribution_weights(values, ndim: int, name: str) -> np.ndarray:
+    try:
+        if np.iscomplexobj(values):
+            raise ValueError("Complex weights are unsupported.")
+        values = np.asarray(values, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must contain finite, nonnegative numeric weights.") from exc
+    if values.ndim != ndim:
+        raise ValueError(f"{name} must be {ndim}D.")
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError(f"{name} must contain finite, nonnegative numeric weights.")
+    return values
+
+
+def _probabilities(weights: np.ndarray) -> tuple[np.ndarray, float]:
+    peak = float(weights.max(initial=0.0))
+    if peak == 0:
+        return weights.copy(), 0.0
+    scaled = weights / peak
+    with np.errstate(over="ignore"):
+        total = float(weights.sum())
+    return scaled / scaled.sum(), total
+
+
+def _entropy(probabilities: np.ndarray, log_base: float) -> np.ndarray:
+    logs = np.log(probabilities, where=probabilities > 0, out=np.zeros_like(probabilities))
+    return -(probabilities * logs).sum(axis=-1) / log_base
+
+
+def shannon_entropy(
+    counts_or_probs,
+    *,
+    base: float = 2.0,
+    support_size: Optional[int] = None,
+    value_column: Optional[str] = None,
+) -> dict[str, Any]:
+    """Measure the diversity of a distribution over categories.
+
+    Parameters
+    ----------
+    counts_or_probs : sequence, numpy.ndarray, pandas.Series, mapping or pandas.DataFrame
+        One-dimensional finite, nonnegative counts, probabilities or weights.
+    base : float, default 2
+        Finite logarithm base greater than 1. Base 2 reports bits.
+    support_size : int or None, default None
+        Alphabet size for normalization. Defaults to the number of supplied
+        entries, including zero-weight bins. An explicit size must cover
+        all positive-weight categories and be at least one.
+    value_column : str or None, default None
+        DataFrame weight column. Defaults to "count" when present, or the
+        unique numeric column.
+
+    Returns
+    -------
+    dict
+        `entropy`, `max_entropy`, `normalized_entropy`, `perplexity`,
+        `observed_categories`, `support_size`, `total_weight`, and `base`.
+        An empty or zero-weight distribution has undefined entropy,
+        normalized entropy and perplexity, returned as NaN.
+    """
+    base = _entropy_base(base)
+    if isinstance(counts_or_probs, pd.DataFrame):
+        counts_or_probs = counts_or_probs[_distribution_value_column(counts_or_probs, value_column)]
+    elif isinstance(counts_or_probs, Mapping):
+        counts_or_probs = list(counts_or_probs.values())
+    values = _distribution_weights(counts_or_probs, 1, "counts_or_probs")
+    observed = int(np.count_nonzero(values))
+    size = _entropy_support_size(support_size, len(values), observed)
+    log_base = math.log(base)
+    maximum = math.log(size) / log_base if size > 1 else 0.0
+    probabilities, total = _probabilities(values)
+    entropy = normalized = perplexity = math.nan
+    if total > 0:
+        entropy = float(_entropy(probabilities, log_base)) or 0.0
+        normalized = min(1.0, max(0.0, entropy / maximum)) if size > 1 else 0.0
+        perplexity = base ** entropy
+    return dict(entropy=entropy, max_entropy=maximum, normalized_entropy=normalized,
+                perplexity=perplexity, observed_categories=observed, support_size=size,
+                total_weight=total, base=base)
+
+
+def _stationary_state_weights(
+    probabilities: np.ndarray, active: np.ndarray, counts: np.ndarray,
+) -> np.ndarray:
+    if probabilities.shape[0] != probabilities.shape[1]:
+        raise ValueError("Stationary weighting requires a square transition matrix.")
+    if not active.any():
+        raise ValueError("Stationary weighting requires at least one active state.")
+    if counts[np.ix_(active, ~active)].any():
+        raise ValueError("Active states transition to dangling states with no outgoing transitions.")
+
+    chain = probabilities[np.ix_(active, active)]
+    # Solve the balance equations directly, including for periodic chains.
+    # Compute the diagonal from leaving probabilities to avoid cancellation
+    # when a state's self-transition probability is close to one.
+    balance = chain.copy()
+    np.fill_diagonal(balance, 0)
+    np.fill_diagonal(balance, -balance.sum(axis=1))
+    # Each balance equation can be scaled independently. Keep rare but
+    # nonzero transitions visible alongside the normalization equation.
+    scale = np.abs(balance).max(axis=0)
+    balance /= np.where(scale > 0, scale, 1)
+    system = np.vstack([balance.T, np.ones(len(chain))])
+    target = np.zeros(len(chain) + 1)
+    target[-1] = 1
+    try:
+        weights, _, rank, _ = np.linalg.lstsq(system, target, rcond=None)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("Could not solve for stationary state weights.") from exc
+    if rank < len(chain):
+        raise ValueError("Stationary state weights are ambiguous or numerically undetermined.")
+    if (weights < -1e-8).any() or not np.isfinite(weights).all():
+        raise ValueError("Invalid stationary state weights.")
+    weights, _ = _probabilities(weights.clip(min=0))
+    if abs(weights @ chain - weights).sum() >= 1e-8:
+        raise ValueError("Stationary state weights did not satisfy the balance equations.")
+    return weights
+
+
+def markov_transition_entropy(
+    transitions,
+    *,
+    base: float = 2.0,
+    stationary_weights: Union[str, Sequence[float], Mapping[Any, float], pd.Series] = "empirical",
+    support_size: Optional[int] = None,
+) -> dict[str, Any]:
+    """Compute conditional entropies and their weighted mean for a transition matrix.
+
+    Parameters
+    ----------
+    transitions : pandas.DataFrame or numpy.ndarray
+        Two-dimensional finite, nonnegative counts or probabilities.
+        Rows represent previous states and columns represent next states.
+        For stationary weighting, corresponding rows and columns must
+        represent the same states in the same order.
+    base : float, default 2
+        Finite logarithm base greater than 1.
+    stationary_weights : {"empirical", "uniform", "stationary"} or sequence or mapping or pandas.Series
+        "empirical" uses outgoing row totals. Counts and globally normalized
+        joint probabilities preserve empirical row frequencies. In a
+        row-normalized matrix, active rows instead receive equal weight.
+        "uniform" weights active rows equally. "stationary" solves for the
+        unique stationary distribution of a square chain with at least one
+        active row and no transitions to rows without outgoing transitions.
+        Explicit mappings and Series align by row label (or integer row
+        position for arrays), with omitted labels receiving zero weight.
+        Sequences follow row order. Explicit weights must have positive
+        total and assign zero weight to rows without outgoing transitions.
+    support_size : int or None, default None
+        Target alphabet size, defaulting to the number of columns. An
+        explicit size must be at least one and cover all active columns.
+
+    Returns
+    -------
+    dict
+        `entropy_rate`, `max_entropy`, `normalized_entropy_rate`,
+        `perplexity`, `row_entropies`, `state_weights`, `active_states`,
+        `support_size`, `total_transitions`, and `base`. Both Series use
+        the row index. Rows without outgoing transitions have NaN entropy
+        and zero weight. With empirical or uniform weights, a matrix with
+        no transitions has NaN rate, normalized rate and perplexity.
+    """
+    base = _entropy_base(base)
+    matrix = _distribution_weights(transitions, 2, "transitions")
+    index = transitions.index if isinstance(transitions, pd.DataFrame) else pd.RangeIndex(matrix.shape[0])
+    active_columns = int(np.count_nonzero(matrix.any(axis=0)))
+    size = _entropy_support_size(support_size, matrix.shape[1], active_columns)
+    log_base = math.log(base)
+    maximum = math.log(size) / log_base if size > 1 else 0.0
+
+    peaks = matrix.max(axis=1, initial=0.0)
+    active = peaks > 0
+    scaled = matrix[active] / peaks[active, None]
+    row_sums = scaled.sum(axis=1)
+    probabilities = np.zeros_like(matrix)
+    probabilities[active] = scaled / row_sums[:, None]
+    row_entropies = np.full(len(matrix), np.nan)
+    row_entropies[active] = _entropy(probabilities[active], log_base)
+    row_entropies[row_entropies == 0] = 0.0
+
+    peak = float(peaks.max(initial=0.0))
+    outgoing = (peaks[active] / peak) * row_sums if peak else np.empty(0)
+    empirical, _ = _probabilities(outgoing)
+    weights = np.zeros(len(matrix))
+    if isinstance(stationary_weights, str):
+        if stationary_weights == "empirical":
+            weights[active] = empirical
+        elif stationary_weights == "uniform":
+            if active.any():
+                weights[active] = 1.0 / active.sum()
+        elif stationary_weights == "stationary":
+            if isinstance(transitions, pd.DataFrame) and not transitions.index.equals(transitions.columns):
+                raise ValueError("Stationary weighting requires identical row and column labels in the same order.")
+            # Check dangling edges before normalizing, which can underflow.
+            weights[active] = _stationary_state_weights(probabilities, active, matrix)
+        else:
+            raise ValueError("stationary_weights must be empirical, uniform, stationary, or explicit weights.")
+    else:
+        supplied = stationary_weights
+        if isinstance(supplied, (Mapping, pd.Series)):
+            supplied = pd.Series(supplied) if isinstance(supplied, Mapping) else supplied
+            if not index.is_unique or not supplied.index.is_unique or not supplied.index.isin(index).all():
+                raise ValueError("Explicit stationary_weights must use unique, known row labels.")
+            supplied = supplied.reindex(index, fill_value=0.0)
+        supplied = _distribution_weights(supplied, 1, "stationary_weights")
+        if len(supplied) != len(index):
+            raise ValueError("Explicit stationary_weights must have one weight per row.")
+        if (supplied[~active] > 0).any():
+            raise ValueError("Explicit stationary_weights assign weight to a zero-outgoing row.")
+        weights, weight_total = _probabilities(supplied)
+        if weight_total == 0:
+            raise ValueError("Explicit stationary_weights must have positive total weight.")
+
+    rate = normalized = perplexity = math.nan
+    if active.any():
+        rate = float(weights[active] @ row_entropies[active]) or 0.0
+        normalized = min(1.0, max(0.0, rate / maximum)) if size > 1 else 0.0
+        perplexity = base ** rate
+    with np.errstate(over="ignore"):
+        total = float(matrix.sum())
+    return dict(entropy_rate=rate, max_entropy=maximum, normalized_entropy_rate=normalized,
+                perplexity=perplexity, row_entropies=pd.Series(row_entropies, index=index),
+                state_weights=pd.Series(weights, index=index), active_states=int(active.sum()),
+                support_size=size, total_transitions=total, base=base)
+
+
+_DISTRIBUTION_LABEL_COLUMNS = (
+    "Pitch", "Pitch Enharmonic", "MIDI", "Pitch Class", "Pitch Class (Real)",
+    "Pitch Class (Real from MIDI)", "Pitch Class (Enharmonic)", "interval",
+    "semitones", "onset_within_measure", "Logical Duration", "Duration",
+    "duration", "Durations", "durations",
+)
+
+
+def _js_distribution(distribution, value_column, label_column):
+    index = None
+    if isinstance(distribution, pd.DataFrame):
+        column = _distribution_value_column(distribution, value_column)
+        others = distribution.columns.drop(column)
+        if label_column is None:
+            if len(others) == 1:
+                label_column = others[0]
+            elif len(others) > 1:
+                known = others[others.isin(_DISTRIBUTION_LABEL_COLUMNS)]
+                if set(known) == {"interval", "semitones"}:
+                    label_column = "interval"
+                elif len(known) == 1:
+                    label_column = known[0]
+                else:
+                    raise ValueError("Specify label_column to identify the distribution categories.")
+        index = distribution.index
+        if label_column is not None:
+            if label_column not in others or not isinstance(distribution[label_column], pd.Series):
+                raise ValueError(f"label_column {label_column!r} must identify one non-value column.")
+            index = pd.Index(distribution[label_column])
+        distribution = distribution[column]
+    elif isinstance(distribution, Mapping):
+        index = pd.Index(list(distribution), tupleize_cols=False)
+        distribution = list(distribution.values())
+    elif isinstance(distribution, pd.Series):
+        index = distribution.index
+    values = _distribution_weights(distribution, 1, "distribution")
+    if index is None:
+        return values
+    if not index.is_unique:
+        raise ValueError("Distribution category labels must be unique.")
+    return pd.Series(values, index=index)
+
+
+def jensen_shannon_divergence(
+    dist_p,
+    dist_q,
+    *,
+    base: float = 2.0,
+    value_column: Optional[str] = None,
+    label_column: Optional[str] = None,
+) -> dict[str, Any]:
+    """Compare two distributions using Jensen–Shannon divergence and distance.
+
+    Parameters
+    ----------
+    dist_p, dist_q : sequence, numpy.ndarray, pandas.Series, mapping or pandas.DataFrame
+        Finite, nonnegative weights with positive totals. Labeled inputs
+        align by the union of their unique categories. Positional inputs
+        must both have the same nonzero length.
+    base : float, default 2
+        Finite logarithm base greater than 1. Base 2 bounds divergence in [0, 1].
+    value_column : str or None, default None
+        DataFrame weight column. Defaults to "count" or the unique numeric column.
+    label_column : str or None, default None
+        DataFrame category column. By default uses the sole non-value column,
+        a recognized CAMAT category column, or the index if only values are present.
+
+    Returns
+    -------
+    dict
+        `divergence`, `distance`, `normalized_divergence`,
+        `normalized_distance`, `shared_categories`, `union_categories`,
+        and `base`. Distance is the square root of divergence. Normalized
+        distances and divergences range from zero (identical) to one
+        (disjoint). Category counts use positive weights.
+    """
+    base = _entropy_base(base)
+    p = _js_distribution(dist_p, value_column, label_column)
+    q = _js_distribution(dist_q, value_column, label_column)
+    if isinstance(p, pd.Series) != isinstance(q, pd.Series):
+        raise ValueError("Use either two labeled distributions or two positional distributions.")
+    if isinstance(p, pd.Series):
+        labels = p.index.union(q.index, sort=False)
+        p = p.reindex(labels, fill_value=0).to_numpy()
+        q = q.reindex(labels, fill_value=0).to_numpy()
+    elif len(p) != len(q) or not len(p):
+        raise ValueError("Positional distributions must have the same nonzero length.")
+    shared = int(np.count_nonzero((p > 0) & (q > 0)))
+    union = int(np.count_nonzero((p > 0) | (q > 0)))
+    p, p_total = _probabilities(p)
+    q, q_total = _probabilities(q)
+    if p_total == 0 or q_total == 0:
+        raise ValueError("Both distributions must have positive total weight.")
+
+    log_two = math.log(2)
+    normalized = 0.0
+    if not np.array_equal(p, q):
+        # Equivalent to the entropy difference, without subtracting large
+        # entropies when the distributions are close.
+        combined = p + q
+        terms = []
+        for probs in (p, q):
+            positive = probs > 0
+            mass = probs[positive]
+            terms.append(float(mass @ (np.log(mass / combined[positive]) + log_two)))
+        normalized = min(1.0, max(0.0, sum(terms) / (2 * log_two)))
+    divergence = normalized * (log_two / math.log(base))
+    return dict(divergence=divergence, distance=math.sqrt(divergence),
+                normalized_divergence=normalized, normalized_distance=math.sqrt(normalized),
+                shared_categories=shared, union_categories=union, base=base)
+
+
 __all__ = [
     'parse_pitch_name',
     'name_to_midi',
@@ -3772,7 +4242,11 @@ __all__ = [
     'check_monophonic_input',
     'melodic_interval_distribution',
     'display_melodic_interval_distribution',
+    'build_successive_pitch_transitions',
     'display_successive_pitch_transition_heatmaps',
+    'shannon_entropy',
+    'markov_transition_entropy',
+    'jensen_shannon_divergence',
     'build_onset_position_counts',
     'display_onset_position_histogram',
 ]
