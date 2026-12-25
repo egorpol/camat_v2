@@ -143,6 +143,26 @@ common cell scale and returns the plotted kernels. Enlarging a query does not
 enlarge the host, so a low score on the original host does not imply a bad
 augmentation. The explainer checks exact arrays and independently planted copies.
 
+## Search retrogrades and inversions
+
+Pass `kernel_transformations=("P", "R", "I", "RI")` to
+`run_pattern_search` to compare prime, retrograde, inversion and retrograde
+inversion. The search transforms the query before resizing it and records the
+transformation in each variant key. For MIDI grids, inversion reflects the
+kernel's pitch rows around their midpoint. For chroma, use
+`kernel_representation="chroma"` and supply an explicit
+`kernel_inversion_pivot`, such as `"C"` or `0.5`. Use
+`kernel_pitch_mode="fixed"` to keep all twelve pitch classes during scaling.
+
+`transform_kernel` also works directly on ternary onset grids, where 0 is
+silence, 1 is sustain and 2 is onset. Retrograde puts each onset at the start of
+its reversed note, preserving consecutive same-pitch events with separate
+onsets. The transform detects ternary grids automatically when they contain at
+least one 2. Binary event scaling still uses 0/1 occupancy grids.
+
+For a query with an absolute MIDI inversion axis or circular chroma shifts, use
+the [independent binary query API](../api/binary_query.md).
+
 ## Inspect the musical result
 
 Follow a match from its heatmap position to the selected binary window and

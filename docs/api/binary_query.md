@@ -37,6 +37,31 @@ with retained-window counts before interpreting how many occurrences were found.
 `plot_query_loss_examples` compares real windows at one fixed scale and pitch
 shift, distinguishing shared requirements, missing requirements and extra notes.
 
+## Retrograde and inversion
+
+Set `transformations=("P", "R", "I", "RI")` to search the prime, retrograde,
+inversion and retrograde inversion. Transformations run before time scaling
+and transposition. MIDI inversion defaults to the midpoint of the query's
+active register. Set `inversion_pivot="A4"` or `inversion_pivot=63.5` to reflect
+around an absolute MIDI axis. With `transpositions="all"`, shifts are reported
+relative to each transformed query's register.
+
+Chroma inversion requires an explicit pitch-class pivot, such as
+`inversion_pivot="D"` or `inversion_pivot=0.5`. For pivot `p`, pitch class
+`x` maps to `(2*p - x) % 12` before circular transposition.
+
+With any selection other than prime alone, variant keys and map rows use
+`(transformation, time_scale, transpose_semitones)`. Placements, matches and
+skipped variants include a `transformation` column. Heatmaps can aggregate
+transpositions within each transformation and scale, and loss examples
+compare windows from one fixed variant. The result also records the
+transformation codes and the numeric pivot when supplied.
+
+This API uses binary occupancy bundles. For retrograde on a ternary onset grid,
+use `transform_kernel` to preserve the onset of each reversed note.
+
+## Follow matches into the score
+
 For the chord study's D–A–D template, moving MIDI preserves the I–V–I / T–D–T
 relationship under uniform transposition: −2 semitones requests C–G–C. Its labels
 name the placed query, not verified source harmonies; even complete occupancy

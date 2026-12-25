@@ -467,3 +467,58 @@ def test_default_variant_key_unchanged_for_inferred_descending_kernel_at_unit_sc
         np.eye(4), kernel, metrics_to_run=["normalized_overlap"], backend="none", top_n_matches=0
     )
     assert key == "axis=x, factor=1, scale_y=1.000, scale_x=1.000"
+
+
+def test_search_transforms_ternary_kernel_before_resizing_and_preserves_variant_order():
+    kernel = np.array([[0, 2, 1, 1, 2, 1, 0], [0, 0, 2, 1, 0, 0, 0]])
+    expected = np.array([[0, 0, 0, 2, 1, 0, 0], [0, 2, 1, 2, 1, 1, 0]]).repeat(2, axis=1)
+    host = np.zeros((4, 22))
+    host[1:3, 5:19] = expected > 0
+    results, kernels, key, _ = run_pattern_search(
+        host, kernel, kernel_scale_factors=[2], kernel_transformations=["prime", "ri", "RI", "R"],
+        binarize_scaled_kernel=False, metrics_to_run=["normalized_overlap"],
+        backend="none", top_n_matches=0,
+    )
+    assert [name.split(", ")[-1] for name in results] == ["transform=P", "transform=RI", "transform=R"]
+    assert key.endswith("transform=R")
+    ri = next(name for name in results if name.endswith("transform=RI"))
+    np.testing.assert_array_equal(kernels[ri], expected)
+    assert results[ri]["normalized_overlap"].loc[1, 5] == pytest.approx(1)
+
+
+def test_search_kernel_encoding_raw_preserves_weighted_grid_values():
+    weighted = np.array([[1.0, 2.0, 2.0, 1.0]])
+    _, kernels, key, _ = run_pattern_search(
+        np.ones((2, 6)), weighted, kernel_transformations="R", kernel_encoding="raw",
+        binarize_scaled_kernel=False, metrics_to_run=["normalized_overlap"],
+        backend="none", top_n_matches=0,
+    )
+    np.testing.assert_array_equal(kernels[key], [[1.0, 2.0, 2.0, 1.0]])
+
+
+def test_search_chroma_inversion_uses_inferred_pitch_order_and_explicit_axis():
+    kernel = np.zeros((12, 3))
+    kernel[11, :2] = 1  # C
+    kernel[4, 2] = 1    # G
+    expected = np.zeros_like(kernel)
+    expected[7, :2] = 1  # C -> E around D
+    expected[2, 2] = 1   # G -> A around D
+    results, kernels, key, _ = run_pattern_search(
+        expected, pd.DataFrame(kernel, index=range(11, -1, -1)),
+        kernel_representation="chroma", kernel_transformations="I", kernel_inversion_pivot="D",
+        metrics_to_run=["normalized_overlap"], backend="none", top_n_matches=0,
+    )
+    assert key.endswith(", transform=I, pivot=D")
+    np.testing.assert_array_equal(kernels[key], expected)
+    assert results[key]["normalized_overlap"].iloc[0, 0] == 1
+
+
+@pytest.mark.parametrize(("options", "error"), [
+    ({"kernel_transformations": []}, "at least one"),
+    ({"kernel_transformations": ["R", "unknown"]}, "Unknown transformation"),
+    ({"kernel_transformations": "RI", "kernel_representation": "chroma"}, "explicit pitch-class pivot"),
+])
+def test_run_pattern_search_validates_transformations(options, error):
+    with pytest.raises(ValueError, match=error):
+        run_pattern_search(np.eye(12), np.eye(12), metrics_to_run=["normalized_overlap"],
+                           backend="none", **options)

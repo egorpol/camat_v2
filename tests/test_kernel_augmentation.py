@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from camat.pattern_search import resize_kernel, run_pattern_search
+from camat.pattern_search import resize_kernel, run_pattern_search, transform_kernel
 
 
 @pytest.fixture
@@ -15,6 +15,87 @@ def motif():
     kernel[3, 10:12] = 1
     kernel[2, 12:] = 1
     return kernel
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8, np.float32])
+@pytest.mark.parametrize("encoding", ["auto", "ternary"])
+def test_ternary_retrograde_keeps_distinct_repeated_notes(dtype, encoding):
+    kernel = np.array([[0, 2, 1, 1, 2, 1, 0],
+                       [2, 2, 0, 2, 1, 1, 1],
+                       [0, 0, 0, 0, 0, 0, 0]], dtype=dtype)
+    expected = [[0, 2, 1, 2, 1, 1, 0],
+                [2, 1, 1, 1, 0, 2, 2],
+                [0, 0, 0, 0, 0, 0, 0]]
+    reversed_grid = transform_kernel(kernel, "retrograde", encoding=encoding)
+    np.testing.assert_array_equal(reversed_grid, expected)
+    np.testing.assert_array_equal(reversed_grid > 0, (kernel > 0)[:, ::-1])
+    np.testing.assert_array_equal(transform_kernel(reversed_grid, "R", encoding=encoding), kernel)
+    np.testing.assert_array_equal(transform_kernel(kernel, "RI", encoding=encoding), reversed_grid[::-1])
+    np.testing.assert_array_equal(transform_kernel(reversed_grid, "I"), transform_kernel(kernel, "RI"))
+    assert reversed_grid.dtype == kernel.dtype and not np.shares_memory(reversed_grid, kernel)
+
+
+def test_ternary_retrograde_keeps_cropped_sustains_without_inventing_onsets():
+    kernel = np.array([[1, 1, 0, 2, 1], [1, 1, 0, 0, 0], [1, 1, 2, 1, 1]])
+    np.testing.assert_array_equal(transform_kernel(kernel, "R"),
+                                  [[2, 1, 0, 1, 1], [0, 0, 0, 1, 1], [2, 1, 1, 1, 1]])
+    for mode in ("raw", "binary"):
+        np.testing.assert_array_equal(transform_kernel(kernel, "R", encoding=mode), kernel[:, ::-1])
+    raw = np.array([[2, .5, 0], [4, 0, 1]])
+    np.testing.assert_array_equal(transform_kernel(raw, "R"), raw[:, ::-1])
+    prime = transform_kernel(kernel, "identity")
+    assert not np.shares_memory(prime, kernel)
+    np.testing.assert_array_equal(prime, kernel)
+
+
+@pytest.mark.parametrize(("pivot", "axis"), [("C", 0), ("D♭", 2), ("C♯", 2), ("F#", 0), (0.5, 1), (5.5, 11)])
+def test_chroma_inversion_pitch_class_axis_and_row_order(pivot, axis):
+    grid = np.zeros((12, 4), dtype=int)
+    grid[0, :2] = [2, 1]
+    grid[7, 2:] = [2, 2]
+    inverted = transform_kernel(grid, "I", representation="chroma", pivot=pivot)
+    expected = np.zeros_like(grid)
+    expected[axis, :2] = [2, 1]
+    expected[(axis - 7) % 12, 2:] = [2, 2]
+    np.testing.assert_array_equal(inverted, expected)
+    np.testing.assert_array_equal(transform_kernel(inverted, "I", representation="chroma", pivot=pivot), grid)
+    ri = transform_kernel(grid, "RI", representation="chroma", pivot=pivot)
+    descending = transform_kernel(grid[::-1], "retrograde-inversion", representation="chroma",
+                                  row_order="high_to_low", pivot=pivot)
+    np.testing.assert_array_equal(ri, descending[::-1])
+    np.testing.assert_array_equal(ri, transform_kernel(inverted, "R", representation="chroma"))
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"representation": "unknown"}, "representation"),
+    ({"row_order": None}, "row_order"),
+    ({"transformation": "reverse-depth"}, "Unknown transformation"),
+    ({"encoding": "unknown"}, "encoding"),
+    ({"representation": "chroma"}, "12 pitch-class rows"),
+    ({"pivot": "C4"}, "no pitch-axis labels"),
+])
+def test_transform_kernel_validates_options(options, message):
+    with pytest.raises(ValueError, match=message):
+        transform_kernel(np.zeros((2, 3)), **options)
+
+
+@pytest.mark.parametrize("pivot", [True, np.bool_(False), 0.3, np.nan, np.inf, "C4", "unknown"])
+def test_chroma_pivot_is_validated_even_for_prime(pivot):
+    with pytest.raises(ValueError, match="pivot"):
+        transform_kernel(np.zeros((12, 3)), representation="chroma", pivot=pivot)
+
+
+@pytest.mark.parametrize("bad_value", [np.inf, np.nan, -1, 1.1, 3])
+def test_explicit_ternary_encoding_validates_all_cells(bad_value):
+    with pytest.raises(ValueError, match="only 0, 1, or 2"):
+        transform_kernel(np.array([[0, 2, bad_value]]), encoding="ternary")
+
+
+def test_chroma_inversion_requires_pivot_but_retrograde_does_not():
+    grid = np.eye(12)
+    with pytest.raises(ValueError, match="explicit pitch-class pivot"):
+        transform_kernel(grid, "I", representation="chroma")
+    np.testing.assert_array_equal(transform_kernel(grid, "R", representation="chroma"), grid[:, ::-1])
 
 
 @pytest.mark.parametrize("method", ["nearest", "bilinear", "area"])

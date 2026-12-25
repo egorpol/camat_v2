@@ -6,7 +6,7 @@ The query's origin and resolution come from its metadata, not from a host crop.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -14,9 +14,11 @@ from matplotlib import pyplot as plt
 from matplotlib.colors import to_rgba
 from matplotlib.patches import Rectangle
 
+from .analysis_utils import name_to_midi
 from .music_utils import BinaryMatrixBundle
 from .pattern_search import (
-    _metric_color_bounds, _score_placements, _validate_metrics, _validate_tversky, resize_kernel,
+    _chroma_pivot, _metric_color_bounds, _normalize_transformations, _score_placements,
+    _twice_pivot, _validate_metrics, _validate_tversky, resize_kernel, transform_kernel,
 )
 
 __all__ = ["search_binary_query", "rank_query_matches", "plot_query_heatmaps",
@@ -26,6 +28,11 @@ _MATCH_COLUMNS = ["score", "time_scale", "transpose_semitones", "row", "col",
                   "grid_onset_QL", "grid_end_QL", "source_onset_QL", "source_end_QL",
                   "required_cells", "shared_cells", "missing_cells", "overlap", "loss_fraction",
                   "extra_cells", "precision", "iou", "f1"]
+
+
+def _query_variant_columns(transformed: bool) -> list[str]:
+    coordinates = ["time_scale", "transpose_semitones"]
+    return ["transformation", *coordinates] if transformed else coordinates
 
 
 def _validate_time_overlap(max_time_iou, max_time_overlap_coef):
@@ -86,6 +93,7 @@ def search_binary_query(
     time_scales=(1.0,), transpositions=(0,), metric="normalized_overlap",
     stride_x=1, top_n=5, min_score=None, max_time_iou=0.5,
     max_time_overlap_coef: float | None = None, tversky_alpha: float = 1.0, tversky_beta: float = 0.5,
+    transformations: Sequence[str] = ("P",), inversion_pivot: float | str | None = None,
 ) -> dict:
     """Search an independent query over time, tempo scales and pitch placements.
 
@@ -117,6 +125,22 @@ def search_binary_query(
     independently limit the overlap with a prior hit across scales and shifts.
     Only valid, completely contained placements are scored. A short/empty host
     or strict threshold can produce no matches. Higher scores rank first.
+
+    Parameters
+    ----------
+    transformations : sequence of str or str, default ("P",)
+        Prime ("P"), retrograde ("R"), inversion ("I"), and retrograde
+        inversion ("RI"). Unique variants run in input order before time
+        scaling and transposition. A non-default selection adds a transformation
+        level to variant keys and score-map rows, and a transformation column
+        to placements, matches and skipped variants.
+    inversion_pivot : float, str or None, default None
+        Axis for pitch inversion. MIDI defaults to the midpoint of the
+        active query register; an explicit axis may be an integer or
+        half-integer MIDI pitch or a note name with octave, such as "A4".
+        Chroma inversion requires a pitch-class name or integer/half-integer
+        axis. The result includes the normalized transformation codes and
+        the numeric pivot when supplied.
     """
     for bundle, label in ((host, "host"), (query, "query")):
         matrix = np.asarray(bundle.matrix)
@@ -154,6 +178,24 @@ def search_binary_query(
             shifts.append(value)
     if not scales or (not shifts and not all_shifts) or any(not np.isfinite(s) or s <= 0 for s in scales):
         raise ValueError("Provide positive finite time scales and at least one transposition.")
+    transforms = _normalize_transformations(transformations)
+    show_transform = transforms != ("P",)
+    representation = "chroma" if chroma else "midi"
+    axis_twice = None
+    if inversion_pivot is not None:
+        if chroma:
+            axis_twice = _chroma_pivot(inversion_pivot)
+        elif isinstance(inversion_pivot, str):
+            midi = name_to_midi(inversion_pivot)
+            if midi is None:
+                raise ValueError("MIDI inversion pivot must be a pitch name with octave such as 'A4'.")
+            axis_twice = 2 * midi
+        else:
+            axis_twice = _twice_pivot(inversion_pivot, "MIDI inversion")
+    resolved_pivot = None
+    if axis_twice is not None:
+        resolved_pivot = axis_twice / 2 if axis_twice % 2 else axis_twice // 2
+
     base = np.asarray(query.matrix).copy()
     descending = host.meta["row_order"] == "high_to_low"
     if query.meta["row_order"] != host.meta["row_order"]:
@@ -169,73 +211,90 @@ def search_binary_query(
         first, last = int(active_rows[0]), int(active_rows[-1]) + 1
         base, query_axis = base[first:last], query_axis[first:last]
         host_axis = np.asarray(host.meta["row_axis_values"], dtype=int)
-    if all_shifts:
-        # Enumerate raw host rows, preserving the full interval pattern. This
-        # also covers a query whose original absolute pitches lie off the host.
-        shifts = list(range(12)) if chroma else sorted(
-            int(host_axis[row] - query_axis[0])
-            for row in range(max(0, len(host_axis) - len(query_axis) + 1))
-        )
     series, variants, skipped, candidates = {}, {}, [], []
     sx = int(stride_x)
     origin = host.meta.get("source_time_origin", 0.0)
-    for scale in scales:
-        timed = resize_kernel(base, 1, scale, pitch_mode="fixed", time_mode="events")
-        if not shifts:
-            skipped.append({"time_scale": scale, "transpose_semitones": None,
-                            "reason": "taller than host MIDI register"})
-        for shift in shifts:
-            key = (scale, shift)
-            if chroma:
-                kernel = np.roll(timed, -shift if descending else shift, axis=0)
-                row = 0
-            else:
-                kernel = timed
-                desired = query_axis + shift
-                positions = np.flatnonzero(host_axis == desired[0])
-                row = int(positions[0]) if positions.size else -1
-                if row < 0 or not np.array_equal(host_axis[row:row+len(desired)], desired):
-                    skipped.append({"time_scale": scale, "transpose_semitones": shift, "reason": "outside host MIDI register"})
+    for code in transforms:
+        transform_field = {"transformation": code} if show_transform else {}
+        transformed = transform_kernel(
+            base, code, representation=representation, row_order=host.meta["row_order"],
+            pivot=resolved_pivot if chroma else None, encoding="binary",
+        )
+        variant_shifts = shifts
+        if chroma:
+            if all_shifts:
+                variant_shifts = range(12)
+        else:
+            transformed_axis = query_axis
+            if "I" in code and axis_twice is not None:
+                transformed_axis = axis_twice - query_axis[::-1].astype(object)
+            if all_shifts:
+                # The shift is relative to each transformed query's register.
+                variant_shifts = sorted(
+                    int(host_axis[row]) - int(transformed_axis[0])
+                    for row in range(max(0, len(host_axis) - len(transformed_axis) + 1))
+                )
+        for scale in scales:
+            timed = resize_kernel(transformed, 1, scale, pitch_mode="fixed", time_mode="events")
+            if not variant_shifts:
+                skipped.append({**transform_field, "time_scale": scale, "transpose_semitones": None,
+                                "reason": "taller than host MIDI register"})
+            for shift in variant_shifts:
+                variant_fields = {**transform_field, "time_scale": scale, "transpose_semitones": shift}
+                key = tuple(variant_fields.values())
+                if chroma:
+                    kernel = np.roll(timed, -shift if descending else shift, axis=0)
+                    row = 0
+                else:
+                    kernel = timed
+                    desired = transformed_axis + shift
+                    positions = np.flatnonzero(host_axis == desired[0])
+                    row = int(positions[0]) if positions.size else -1
+                    if row < 0 or not np.array_equal(host_axis[row:row+len(desired)], desired):
+                        skipped.append({**variant_fields, "reason": "outside host MIDI register"})
+                        continue
+                if not kernel.any() or kernel.shape[1] > host.matrix.shape[1]:
+                    skipped.append({**variant_fields,
+                                    "reason": "empty after quantization" if not kernel.any() else "longer than host"})
                     continue
-            if not kernel.any() or kernel.shape[1] > host.matrix.shape[1]:
-                skipped.append({"time_scale": scale, "transpose_semitones": shift,
-                                "reason": "empty after quantization" if not kernel.any() else "longer than host"})
-                continue
-            work = host.matrix[row:row + kernel.shape[0]]
-            # Use the same summation order for every musical placement.
-            if descending:
-                work, score_kernel = work[::-1], kernel[::-1]
-            else:
-                score_kernel = kernel
-            arrays, raw, active = _score_placements(work, score_kernel, metrics, 1, sx, alpha, beta)
-            cols = range(0, work.shape[1] - kernel.shape[1] + 1, sx)
-            scores = arrays[metric][0]
-            series[key] = pd.Series(scores, index=cols)
-            variants[key] = {"kernel": kernel.copy(), "row": row}
-            required_cells = int(kernel.sum())
-            for i, (col, score) in enumerate(zip(cols, scores)):
-                if not np.isfinite(score):
-                    continue
-                shared_cells = int(raw[0, i])
-                missing_cells = required_cells - shared_cells
-                start, end = col * resolution, (col + kernel.shape[1]) * resolution
-                candidates.append({"score": float(score), "time_scale": scale, "transpose_semitones": shift,
-                                   "row": row, "col": col, "grid_onset_QL": start, "grid_end_QL": end,
-                                   "source_onset_QL": start + origin, "source_end_QL": end + origin,
-                                   "required_cells": required_cells, "shared_cells": shared_cells,
-                                   "missing_cells": missing_cells, "overlap": shared_cells / required_cells,
-                                   "loss_fraction": missing_cells / required_cells,
-                                   "extra_cells": int(active[0, i]) - shared_cells,
-                                   "precision": arrays["precision"][0, i], "iou": arrays["iou"][0, i],
-                                   "f1": arrays["f1"][0, i]})
+                work = host.matrix[row:row + kernel.shape[0]]
+                # Use the same summation order for every musical placement.
+                if descending:
+                    work, score_kernel = work[::-1], kernel[::-1]
+                else:
+                    score_kernel = kernel
+                arrays, raw, active = _score_placements(work, score_kernel, metrics, 1, sx, alpha, beta)
+                cols = range(0, work.shape[1] - kernel.shape[1] + 1, sx)
+                scores = arrays[metric][0]
+                series[key] = pd.Series(scores, index=cols)
+                variants[key] = {"kernel": kernel.copy(), "row": row}
+                required_cells = int(kernel.sum())
+                for i, (col, score) in enumerate(zip(cols, scores)):
+                    if not np.isfinite(score):
+                        continue
+                    shared_cells = int(raw[0, i])
+                    missing_cells = required_cells - shared_cells
+                    start, end = col * resolution, (col + kernel.shape[1]) * resolution
+                    candidates.append({"score": float(score), **variant_fields,
+                                       "row": row, "col": col, "grid_onset_QL": start, "grid_end_QL": end,
+                                       "source_onset_QL": start + origin, "source_end_QL": end + origin,
+                                       "required_cells": required_cells, "shared_cells": shared_cells,
+                                       "missing_cells": missing_cells, "overlap": shared_cells / required_cells,
+                                       "loss_fraction": missing_cells / required_cells,
+                                       "extra_cells": int(active[0, i]) - shared_cells,
+                                       "precision": arrays["precision"][0, i], "iou": arrays["iou"][0, i],
+                                       "f1": arrays["f1"][0, i]})
     maps = pd.DataFrame(series).T.sort_index(axis=1)
-    maps.index = pd.MultiIndex.from_tuples(list(series), names=["time_scale", "transpose_semitones"])
-    placements = pd.DataFrame(candidates, columns=_MATCH_COLUMNS)
+    variant_columns = _query_variant_columns(show_transform)
+    match_columns = ["score", *variant_columns, *_MATCH_COLUMNS[3:]]
+    maps.index = pd.MultiIndex.from_tuples(list(series), names=variant_columns)
+    placements = pd.DataFrame(candidates, columns=match_columns)
     matches = rank_query_matches(placements, top_n=top_n, min_score=min_score, max_time_iou=max_time_iou,
                                  max_time_overlap_coef=max_time_overlap_coef)
     return {"maps": maps, "variants": variants, "matches": matches, "placements": placements,
-            "skipped": pd.DataFrame(skipped, columns=["time_scale", "transpose_semitones", "reason"]),
-            "metric": metric, "representation": "chroma" if chroma else "MIDI"}
+            "skipped": pd.DataFrame(skipped, columns=[*variant_columns, "reason"]),
+            "metric": metric, "representation": "chroma" if chroma else "MIDI",
+            "transformations": transforms, "inversion_pivot": resolved_pivot}
 
 
 def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=0,
@@ -243,9 +302,8 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
     """Compare score maps, marking one rank or every shortlisted hit (rank=None).
 
     ``aggregate_transpositions=True`` shows the maximum across searched shifts
-    at each time/scale, keeping large MIDI scans legible. The original maps and
-    hit transpositions remain unchanged; this overview does not describe a
-    single fixed transposition. ``colors`` assigns colors in shortlist order.
+    at each time and scale within each transformation, keeping large MIDI
+    scans legible. ``colors`` assigns colors in shortlist order.
     """
     if not results:
         raise ValueError("Provide at least one search result to plot.")
@@ -253,9 +311,12 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
         colors = list(colors)
         if not colors:
             raise ValueError("colors must contain at least one color.")
-    maps_to_plot = [result["maps"].groupby(level="time_scale", sort=False).max()
-                    if aggregate_transpositions and not result["maps"].empty else result["maps"]
-                    for result in results.values()]
+    maps_to_plot = []
+    for result in results.values():
+        maps = result["maps"]
+        if aggregate_transpositions and not maps.empty:
+            maps = maps.groupby(level=maps.index.names[:-1], sort=False).max()
+        maps_to_plot.append(maps)
     heights = [max(2.6, 1 + 0.25 * len(maps)) for maps in maps_to_plot]
     fig, axes = plt.subplots(len(results), 1, figsize=(12, sum(heights)),
                              gridspec_kw={"height_ratios": heights}, squeeze=False, layout="constrained")
@@ -272,8 +333,15 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
         heat = ax.imshow(maps.to_numpy(), aspect="auto", interpolation="nearest", cmap="viridis",
                          vmin=bounds[0], vmax=bounds[1], origin="upper",
                          extent=(left, right, len(maps)-0.5, -0.5))
-        labels = ([f"time ×{s:g}" for s in maps.index] if aggregate_transpositions else
-                  [f"time ×{s:g}; {t:+g} st" for s, t in maps.index])
+        variant_names = result["maps"].index.names
+        transformed = "transformation" in variant_names
+        labels = []
+        for key in maps.index:
+            parts = key if isinstance(key, tuple) else (key,)
+            prefix = f"{parts[0]}, " if transformed else ""
+            scale, *shift = parts[1:] if transformed else parts
+            suffix = f"; {shift[0]:+g} st" if shift else ""
+            labels.append(f"{prefix}time ×{scale:g}{suffix}")
         ax.set_yticks(range(len(maps)), labels)
         ax.set(title=name + (" — max over searched pitch shifts" if aggregate_transpositions else ""),
                xlabel="Window start on grid (QL)", ylabel="Query variant")
@@ -282,10 +350,11 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
             if not 0 <= selected_rank < len(result["matches"]):
                 continue
             hit = result["matches"].iloc[selected_rank]
-            key = (hit["time_scale"], hit["transpose_semitones"])
+            key = tuple(hit[variant_names])
             if key not in result["maps"].index or not min(left, right) <= hit["grid_onset_QL"] <= max(left, right):
                 continue
-            row = maps.index.get_loc(key[0] if aggregate_transpositions else key)
+            map_key = key[:-1] if transformed else key[0]
+            row = maps.index.get_loc(map_key if aggregate_transpositions else key)
             if colors is not None and selected_rank >= len(colors):
                 plt.close(fig)
                 raise ValueError(f"colors must contain at least {selected_rank + 1} entries to annotate rank {selected_rank}.")
@@ -300,7 +369,8 @@ def plot_query_heatmaps(results: Mapping[str, dict], resolution: float, *, rank=
 def plot_query_loss_examples(host: BinaryMatrixBundle, result: dict, placements: pd.DataFrame):
     """Compare missing requirements in actual windows of one fixed query variant.
 
-    Select rows from ``result['placements']`` at one time scale and transposition.
+    Select rows from ``result['placements']`` at one transformation, time scale
+    and transposition.
     The first panel is the query; subsequent panels count shared/missing cells
     directly from the source matrix. Gray extra host cells do not increase
     occupancy loss. All panels use time relative to each window's start, with
@@ -309,10 +379,11 @@ def plot_query_loss_examples(host: BinaryMatrixBundle, result: dict, placements:
     from matplotlib.colors import ListedColormap
     from matplotlib.patches import Patch
 
-    if placements.empty or len(placements[["time_scale", "transpose_semitones"]].drop_duplicates()) != 1:
-        raise ValueError("Select nonempty placements of one time scale and transposition.")
+    variant_names = _query_variant_columns("transformation" in placements)
+    if placements.empty or len(placements[variant_names].drop_duplicates()) != 1:
+        raise ValueError("Select nonempty placements of one time scale and transposition within one transformation.")
     first = placements.iloc[0]
-    variant = result["variants"][(first["time_scale"], first["transpose_semitones"])]
+    variant = result["variants"][tuple(first[variant_names])]
     kernel, row = variant["kernel"], variant["row"]
     h, w = kernel.shape
     if (placements["row"] != row).any():
@@ -360,7 +431,8 @@ def plot_binary_query_match(host: BinaryMatrixBundle, result: dict, *, rank=0):
     if not 0 <= rank < len(result["matches"]):
         raise ValueError("Choose a rank in the returned matches.")
     hit = result["matches"].iloc[rank]
-    variant = result["variants"][(hit["time_scale"], hit["transpose_semitones"])]
+    variant_names = _query_variant_columns("transformation" in hit.index)
+    variant = result["variants"][tuple(hit[variant_names])]
     kernel = variant["kernel"]
     row, col = int(hit["row"]), int(hit["col"])
     h, w = kernel.shape

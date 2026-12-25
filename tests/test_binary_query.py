@@ -336,3 +336,147 @@ def test_trace_plot_uses_correct_source_window_and_visible_fill(mode):
     plt.close(piano)
     plt.close(plot_query_heatmaps({mode: result}, 0.25))
     plt.close(plot_binary_query_match(host, result))
+
+
+def motif_notes(events):
+    return pd.DataFrame(events, columns=["MIDI", "Global Onset", "Duration"])
+
+
+@pytest.mark.parametrize("order", ["high_to_low", "low_to_high"])
+@pytest.mark.parametrize(("pivot", "reflected", "resolved"), [
+    (None, [65, 63, 60], None),
+    (63.5, [67, 65, 62], 63.5),
+    ("A4", [78, 76, 73], 69),
+    (69, [78, 76, 73], 69),
+])
+def test_query_midi_inversion_reflects_trimmed_register(order, pivot, reflected, resolved):
+    query = bundle(motif_notes([(60, 0, .5), (62, .5, .25), (65, .75, .75)]), "full",
+                   "low_to_high" if order == "high_to_low" else "high_to_low")
+    host = bundle(motif_notes([(reflected[0], 0, .5), (reflected[1], .5, .25),
+                               (reflected[2], .75, .75)]), "minmax", order)
+    result = search_binary_query(host, query, transformations="inversion", inversion_pivot=pivot, min_score=1)
+    assert result["transformations"] == ("I",)
+    assert result["inversion_pivot"] == resolved
+    assert list(result["variants"]) == [("I", 1., 0)]
+    assert result["maps"].index.names == ["transformation", "time_scale", "transpose_semitones"]
+    hit, = result["matches"].itertuples(index=False)
+    assert (hit.score, hit.transformation, hit.transpose_semitones, hit.col) == (1, "I", 0, 0)
+    np.testing.assert_array_equal(result["variants"][("I", 1., 0)]["kernel"], host.matrix)
+
+
+@pytest.mark.parametrize("order", ["high_to_low", "low_to_high"])
+def test_query_all_midi_shifts_are_relative_to_each_transformed_axis(order):
+    query = bundle(motif_notes([(60, 0, .5), (62, .5, .25), (65, .75, .75)]), "minmax", order)
+    host = bundle(motif_notes([(60, 0, .25), (70, 0, .25), (67, 1, .5),
+                               (65, 1.5, .25), (62, 1.75, .75)]), "minmax", order)
+    result = search_binary_query(host, query, transformations=("original", "I", "inversion", "R"),
+                                 inversion_pivot=63.5, transpositions="all", min_score=1, top_n=None)
+    assert result["transformations"] == ("P", "I", "R")
+    assert list(result["maps"].index) == [
+        (code, 1., shift)
+        for code, shifts in [("P", range(6)), ("I", range(-2, 4)), ("R", range(6))]
+        for shift in shifts
+    ]
+    assert list(result["variants"]) == list(result["maps"].index)
+    assert result["placements"].columns[:4].tolist() == [
+        "score", "transformation", "time_scale", "transpose_semitones",
+    ]
+    assert result["matches"].columns.equals(result["placements"].columns)
+    assert result["placements"].shape[1] == 19
+    assert result["skipped"].columns.tolist() == ["transformation", "time_scale", "transpose_semitones", "reason"]
+    hit = result["matches"].iloc[0]
+    assert (hit["transformation"], hit["transpose_semitones"], hit["grid_onset_QL"]) == ("I", 0, 1.)
+
+
+@pytest.mark.parametrize("order", ["high_to_low", "low_to_high"])
+def test_query_chroma_ri_applies_pivot_before_time_scaling_and_circular_shift(order):
+    query = bundle(motif_notes([(60, 0, .5), (63, .5, .25), (67, .75, .75)]), "chroma",
+                   "low_to_high" if order == "high_to_low" else "high_to_low")
+    host = bundle(motif_notes([(80, 0, 1.5), (72, 1.5, .5), (75, 2, 1)]), "chroma", order)
+    result = search_binary_query(host, query, transformations="RI", inversion_pivot=.5,
+                                 transpositions=[2, 14], time_scales=[2], min_score=1)
+    assert result["transformations"] == ("RI",)
+    assert result["inversion_pivot"] == .5
+    assert result["matches"]["score"].tolist() == [1]
+    key, = result["variants"]
+    assert key == ("RI", 2., 2)
+    np.testing.assert_array_equal(result["variants"][key]["kernel"], host.matrix)
+
+
+def test_query_prime_alias_preserves_schema_and_explicit_pivot_is_resolved():
+    query = bundle(progression(), "chroma")
+    default = search_binary_query(query, query)
+    prime = search_binary_query(query, query, transformations=["prime", "P"], inversion_pivot="G♭")
+    assert default["inversion_pivot"] is None and prime["inversion_pivot"] == 6
+    assert default["transformations"] == prime["transformations"] == ("P",)
+    for name in ("maps", "matches", "placements", "skipped"):
+        pd.testing.assert_frame_equal(default[name], prime[name])
+    assert list(prime["variants"]) == [(1., 0)]
+
+
+@pytest.mark.parametrize(("mode", "options", "message"), [
+    ("chroma", {"transformations": "I"}, "explicit pitch-class pivot"),
+    ("chroma", {"transformations": "R", "inversion_pivot": "C4"}, "pitch-class name"),
+    ("minmax", {"transformations": "I", "inversion_pivot": "C"}, "name with octave"),
+    ("minmax", {"transformations": "RI", "inversion_pivot": True}, "pivot"),
+    ("minmax", {"transformations": "I", "inversion_pivot": 63.1}, "pivot"),
+    ("minmax", {"transformations": []}, "at least one"),
+    ("minmax", {"transformations": ["P", "unknown"]}, "Unknown transformation"),
+])
+def test_query_transform_validation(mode, options, message):
+    query = bundle(progression(), mode)
+    with pytest.raises(ValueError, match=message):
+        search_binary_query(query, query, **options)
+
+
+def test_query_inversion_outside_host_keeps_empty_transformed_schema():
+    host = bundle(progression(), "minmax")
+    result = search_binary_query(host, host, transformations="I", inversion_pivot=40)
+    assert result["maps"].empty and len(result["maps"].index.names) == 3
+    assert result["placements"].empty and "transformation" in result["placements"]
+    skipped, = result["skipped"].itertuples(index=False)
+    assert tuple(skipped) == ("I", 1., 0, "outside host MIDI register")
+
+
+def test_transformed_query_plotters_use_three_part_keys():
+    from matplotlib import pyplot as plt
+    query = bundle(motif_notes([(60, 0, .5), (63, .5, .25), (67, .75, .75)]), "chroma")
+    result = search_binary_query(query, query, transformations=["P", "R"], transpositions=[0, 2],
+                                 time_scales=[1, 0.5], top_n=5, max_time_iou=None)
+    original = result["maps"].copy()
+    figs = []
+    try:
+        for aggregate in (False, True):
+            fig = plot_query_heatmaps({"motif": result}, 0.25, aggregate_transpositions=aggregate, rank=None)
+            figs.append(fig)
+            expected = (original.groupby(level=["transformation", "time_scale"], sort=False).max()
+                        if aggregate else original)
+            np.testing.assert_allclose(fig.axes[0].images[0].get_array().filled(np.nan), expected.to_numpy())
+            assert [tick.get_text()[0] for tick in fig.axes[0].get_yticklabels()] == list(
+                expected.index.get_level_values("transformation")
+            )
+            for tag, hit in zip(fig.axes[0].texts, result["matches"].itertuples(), strict=True):
+                key = (hit.transformation, hit.time_scale) if aggregate else (
+                    hit.transformation, hit.time_scale, hit.transpose_semitones
+                )
+                assert tag.xy == (hit.grid_onset_QL, expected.index.get_loc(key))
+
+        r_hit = result["matches"].query("transformation == 'R'").iloc[0]
+        key = (r_hit["transformation"], r_hit["time_scale"], r_hit["transpose_semitones"])
+        match = plot_binary_query_match(query, result, rank=r_hit.name)
+        figs.append(match)
+        selection = result["placements"].query(
+            "transformation == 'R' and time_scale == @r_hit.time_scale and transpose_semitones == @r_hit.transpose_semitones"
+        )
+        loss = plot_query_loss_examples(query, result, selection.head(1))
+        figs.append(loss)
+        expected = result["variants"][key]["kernel"][::-1]
+        np.testing.assert_array_equal(match.axes[0].images[0].get_array(), expected)
+        np.testing.assert_array_equal(loss.axes[0].images[0].get_array(), expected)
+        mixed = result["placements"].query("time_scale == 1 and transpose_semitones == 0")
+        with pytest.raises(ValueError, match="within one transformation"):
+            plot_query_loss_examples(query, result, mixed)
+        pd.testing.assert_frame_equal(result["maps"], original)
+    finally:
+        for fig in figs:
+            plt.close(fig)
