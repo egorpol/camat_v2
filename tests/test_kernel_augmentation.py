@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from camat.pattern_search import resize_kernel, run_pattern_search
@@ -178,3 +179,56 @@ def test_events_rejects_soft_values_even_at_identity():
 def test_invalid_weights_rejected(value):
     with pytest.raises(ValueError, match="finite and nonnegative"):
         resize_kernel([[value]], 1, 1)
+
+
+@pytest.mark.parametrize("pitch_mode", ["intervals", "stretch", "fixed"])
+@pytest.mark.parametrize("time_mode", ["events", "resample"])
+@pytest.mark.parametrize("method", ["nearest", "bilinear", "area"])
+@pytest.mark.parametrize("rounding", ["nearest", "floor", "ceil"])
+def test_pitch_augmentation_is_row_order_invariant(pitch_mode, time_mode, method, rounding):
+    kernel = np.zeros((8, 4))
+    kernel[[0, 2, 7], [0, 1, 2]] = 1
+    opts = dict(pitch_mode=pitch_mode, time_mode=time_mode, method=method, rounding=rounding)
+    low = resize_kernel(kernel, 1.5, 1.5, row_order="low_to_high", **opts)
+    high = resize_kernel(kernel[::-1], 1.5, 1.5, row_order="high_to_low", **opts)
+    np.testing.assert_array_equal(low, high[::-1])
+    if pitch_mode == "intervals":
+        np.testing.assert_array_equal(np.flatnonzero(low.any(axis=1)), [0, 3, 11 if rounding == "ceil" else 10])
+
+
+def test_run_infers_descending_kernel_axis_and_can_override_it():
+    kernel = np.zeros((8, 2))
+    kernel[[0, 2, 7], 0] = 1
+    descending = pd.DataFrame(kernel[::-1], index=list(range(67, 59, -1)))
+    opts = dict(metrics_to_run=["normalized_overlap"], kernel_pitch_mode="intervals",
+                kernel_scale_factors=[1.5], kernel_scale_axes=["y"], backend="none")
+    _, inferred, inferred_key, _ = run_pattern_search(np.ones((15, 2)), descending, **opts)
+    _, explicit, explicit_key, _ = run_pattern_search(
+        np.ones((15, 2)), descending, kernel_row_order="low_to_high", **opts
+    )
+    np.testing.assert_array_equal(inferred[inferred_key][::-1], resize_kernel(kernel, 1.5, 1, pitch_mode="intervals"))
+    np.testing.assert_array_equal(explicit[explicit_key], resize_kernel(kernel[::-1], 1.5, 1, pitch_mode="intervals"))
+    with pytest.raises(ValueError, match="row_order"):
+        resize_kernel(kernel, 1, 1, row_order="descending")
+    with pytest.raises(ValueError, match="row_order"):
+        run_pattern_search(kernel, kernel, kernel_row_order="descending", **opts)
+
+
+@pytest.mark.parametrize("width,scale,expected_width", [(45, 7 / 5, 63), (49, 1 / 49, 1)])
+def test_event_floors_snap_near_integer_boundaries(width, scale, expected_width):
+    result = resize_kernel(np.ones((1, width)), 1, scale, pitch_mode="fixed", time_mode="events", rounding="floor")
+    np.testing.assert_array_equal(result, np.ones((1, expected_width)))
+
+
+@pytest.mark.parametrize("method,mode,threshold", [
+    ("nearest", "events", 0.0),
+    ("area", "resample", 0.75),
+])
+def test_search_skips_collapsed_and_binarized_empty_variants(method, mode, threshold):
+    result, kernels, key, raw = run_pattern_search(
+        np.ones((1, 4)), [[1, 0]], metrics_to_run=["normalized_overlap"],
+        kernel_scale_factors=[.5, 1], kernel_time_mode=mode, kernel_resize_method=method,
+        binarize_threshold=threshold, backend="none",
+    )
+    assert list(result) == list(kernels) == [key] and "factor=1," in key
+    assert raw is not None

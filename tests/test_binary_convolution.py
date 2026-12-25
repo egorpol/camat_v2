@@ -5,12 +5,75 @@ import pytest
 
 from camat.binary_convolution import (
     EXAMPLE_PATTERNS,
+    animate_sliding_window,
+    binary_score_details,
     choose_placements,
     make_random_host,
     plot_kernel_augmentations,
     plot_kernel_scales,
     resolve_example_pattern,
 )
+
+
+@pytest.mark.parametrize("max_frames", [1, 5, None])
+def test_animation_checkpoints_fill_all_previous_placements_and_replay(max_frames):
+    anim, scores = animate_sliding_window(np.eye(6), np.eye(2), max_frames=max_frames)
+    assert scores.shape == (5, 5)
+    frames = list(anim.new_frame_seq())
+    assert len(frames) == (25 if max_frames is None else max_frames)
+    anim._init_draw()
+    _, image = anim._func(frames[-1])
+    np.testing.assert_array_equal(image.get_array(), scores)
+    _, image = anim._func(frames[0])
+    replay = image.get_array()
+    if max_frames == 1:
+        np.testing.assert_array_equal(replay, scores)
+    else:
+        assert replay[0, 0] == scores[0, 0]
+        assert np.ma.count_masked(replay) == 24
+        _, image = anim._func(frames[1])
+        assert np.ma.count(image.get_array()) == (7 if max_frames == 5 else 2)
+
+
+@pytest.mark.parametrize("max_frames", [0, -1, 2.5, 2.0, True, np.nan])
+def test_animation_validates_max_frames(max_frames):
+    with pytest.raises(ValueError, match="max_frames"):
+        animate_sliding_window(np.eye(3), np.eye(2), max_frames=max_frames)
+
+
+def test_animation_rejects_zero_valid_placements():
+    with pytest.raises(ValueError, match="no valid placements"):
+        animate_sliding_window(np.eye(2), np.eye(3))
+
+
+def test_score_details_handles_constants_and_clips_self_matches():
+    rng = np.random.default_rng(42)
+    constant = np.full((3, 3), .1)
+    kernel = np.eye(3)
+    for left, right in [(constant, constant), (constant, kernel), (kernel, constant)]:
+        details = binary_score_details(left, right)
+        assert details["normalized_cross_correlation"] == 0.0
+        assert details["cross_covariance"] == 0.0
+    for _ in range(25):
+        pattern = rng.integers(0, 2, (7, 9))
+        assert binary_score_details(pattern, pattern)["normalized_cross_correlation"] == 1.
+        assert binary_score_details(pattern, 1 - pattern)["normalized_cross_correlation"] == -1.
+
+
+def test_score_details_reports_weighted_sets_and_validates_inputs():
+    kernel, window = [[1., .5, 0.]], [[.5, .5, 1.]]
+    details = binary_score_details(kernel, window, tversky_alpha=.5, tversky_beta=2)
+    assert details["shared"] == .75 and details["missing"] == .75 and details["extra"] == 1.25
+    assert details["precision"] == .75 / 2
+    assert details["iou"] == .75 / 2.75
+    assert details["f1"] == 1.5 / 3.5
+    assert details["tversky"] == .75 / (.75 + .5 * .75 + 2 * 1.25)
+    empty = binary_score_details([[0]], [[0]], tversky_alpha=0, tversky_beta=0)
+    assert all(empty[name] == 0 for name in ["precision", "iou", "f1", "tversky"])
+    with pytest.raises(ValueError, match="tversky_alpha"):
+        binary_score_details(kernel, window, tversky_alpha=np.nan)
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        binary_score_details(kernel, [[2, 0, 0]])
 
 
 def test_resolve_example_pattern_returns_copy() -> None:

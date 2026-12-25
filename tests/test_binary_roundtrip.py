@@ -7,7 +7,7 @@ from camat.binary_roundtrip import (
     describe_binary_span_sources, make_roundtrip_example,
     prepare_binary_timeline, split_binary_voices, find_binary_matches,
     binary_match_sources, plot_binary_comparison, plot_binary_search_trace,
-    extract_binary_kernel, rank_binary_matches,
+    extract_binary_kernel, rank_binary_matches, plot_matched_source, plot_matched_sources,
 )
 from camat.music_utils import (
     binary_matrix_to_df_from_meta, create_binary_matrix, create_binary_matrix_bundle,
@@ -325,3 +325,102 @@ def test_rank_filters_near_duplicate_windows_and_source_time_not_heatmap():
     assert rank_binary_matches(bundle, kernel, frame, min_score=1.1)["matches"].empty
     with pytest.raises(ValueError, match="padding='valid'"):
         rank_binary_matches(bundle, kernel, frame.rename(columns={0: -1}))
+
+
+@pytest.mark.parametrize("order", ["high_to_low", "low_to_high"])
+@pytest.mark.parametrize("mode", ["minmax", "full"])
+def test_rank_accepts_midi_labels_and_returns_actual_anchor(order, mode):
+    bundle = create_binary_matrix_bundle(
+        notes([(58, 0, 1), (66, 3, 1)]), resolution_method="manual", manual_resolution=1,
+        row_order=order, y_mode=mode,
+    )
+    kernel = np.ones((2, 1))
+    frame = pd.DataFrame([[.9], [.7]], index=pd.Index([60, 64], name="MIDI"), columns=[2])
+    ranked = rank_binary_matches(bundle, kernel, frame, row_coordinates="midi")
+    assert ranked["matches"]["anchor_MIDI"].tolist() == [60, 64]
+    for hit in ranked["matches"].itertuples():
+        assert bundle.meta["row_axis_values"][hit.row] == hit.anchor_MIDI
+        assert hit.score == frame.loc[hit.anchor_MIDI, hit.col]
+    assert ranked["rows"] == sorted(ranked["rows"])
+    with pytest.raises(ValueError, match='row_coordinates="midi"'):
+        rank_binary_matches(bundle, kernel, frame)
+    with pytest.raises(ValueError, match="padding='valid'"):
+        rank_binary_matches(bundle, kernel, frame.iloc[:1].set_axis([bundle.meta["row_axis_values"][-1]]),
+                            row_coordinates="midi")
+    with pytest.raises(ValueError, match="present in the host row axis"):
+        rank_binary_matches(bundle, kernel, frame.iloc[:1].set_axis([999]), row_coordinates="midi")
+
+
+def test_rank_rejects_midi_like_names_and_descending_raw_rows():
+    bundle = create_binary_matrix_bundle(notes([(60, 0, 1), (64, 0, 1)]))
+    for index in (pd.Index([1, 0]), pd.Index([0, 1], name="PiTcH"), pd.Index([0], name="midi_pitch")):
+        with pytest.raises(ValueError, match='row_coordinates="midi"'):
+            rank_binary_matches(bundle, [[1]], pd.DataFrame(1., index=index, columns=[0]))
+    with pytest.raises(ValueError, match="row_coordinates"):
+        rank_binary_matches(bundle, [[1]], pd.DataFrame([[1.]]), row_coordinates="pitch_class")
+
+
+def test_window_overlap_coefficient_filters_intersecting_rectangles():
+    bundle = create_binary_matrix_bundle(notes([(60, 0, 6), (64, 0, 6)]),
+                                         resolution_method="manual", manual_resolution=1)
+    frame = pd.DataFrame([[1., .9, .8], [.7, .6, .5]], index=[0, 1], columns=[0, 1, 2])
+    kernel = np.ones((2, 2))
+    assert len(rank_binary_matches(bundle, kernel, frame, top_n=6, max_window_iou=1 / 3)["matches"]) == 6
+    kept = rank_binary_matches(bundle, kernel, frame, top_n=6, max_window_overlap_coef=.25)["matches"]
+    assert list(zip(kept["row"], kept["col"])) == [(0, 0), (0, 2), (1, 1)]
+    touching = rank_binary_matches(bundle, kernel, frame, top_n=6, max_window_overlap_coef=0)["matches"]
+    assert list(zip(touching["row"], touching["col"])) == [(0, 0), (0, 2)]
+    with pytest.raises(ValueError, match="max_window_overlap_coef"):
+        rank_binary_matches(bundle, kernel, frame, max_window_overlap_coef=np.nan)
+
+
+def test_match_sources_and_spans_require_provenance():
+    bundle = create_binary_matrix_bundle(notes([(60, 0, 1)]), include_provenance=False)
+    for get_sources in [lambda: binary_match_sources(bundle, [[1]], 0, 0),
+                        lambda: describe_binary_span_sources(bundle)]:
+        with pytest.raises(ValueError, match="Provenance metadata is required.*include_provenance=True"):
+            get_sources()
+
+
+@pytest.mark.parametrize("context_type", ["default", "same_table", "external", "external_limited_provenance"])
+def test_match_plots_highlight_notes_with_and_without_ids(context_type):
+    from matplotlib import pyplot as plt
+    from matplotlib.colors import to_rgba
+
+    source = notes([(60, 0, 1), (62, 0, 1), (65, 2, 1)]).assign(
+        Voice=["S", "A", "B"], xml_id=[None, "matched", "other"]
+    )
+    source.index = [7, 7, 0]
+    provenance_columns = ["MIDI"] if context_type == "external_limited_provenance" else None
+    bundle = create_binary_matrix_bundle(source, include_provenance=True, row_order="low_to_high",
+                                         resolution_method="manual", manual_resolution=1,
+                                         provenance_columns=provenance_columns)
+    trace = binary_match_sources(bundle, [[1], [0], [1]], 0, 0)
+    if context_type.startswith("external"):
+        context = source.drop(columns="xml_id").iloc[::-1].copy()
+        context = pd.concat([context, context.iloc[[-1]].assign(Voice="different")])
+        selected = [False, True, True, False]
+    else:
+        context = source if context_type == "same_table" else None
+        selected = [True, True, False]
+    fig = plot_matched_source(bundle, trace, context_notes=context)
+    assert [patch.get_facecolor() == to_rgba("#cf268c", .95)
+            for patch in fig.axes[0].patches[:len(selected)]] == selected
+    plt.close(fig)
+    fig = plot_matched_sources(bundle, [trace, trace], context_notes=context, shared_color="#101010")
+    assert [patch.get_facecolor() == to_rgba("#101010", .95)
+            for patch in fig.axes[0].patches[:len(selected)]] == selected
+    assert "Note contributes to multiple hits" in [text.get_text() for text in fig.legends[0].texts]
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("metric", ["normalized_overlap", "precision", "iou", "jaccard", "f1", "dice", "tversky"])
+def test_trace_plot_uses_fixed_set_metric_bounds(metric):
+    from matplotlib import pyplot as plt
+
+    bundle = create_binary_matrix_bundle(notes([(60, 0, 2)]), resolution_method="manual", manual_resolution=1)
+    kernel = np.ones((1, 1))
+    result = rank_binary_matches(bundle, kernel, pd.DataFrame([[.2, .4]]), metric=metric)
+    fig = plot_binary_search_trace(bundle, kernel, result)
+    assert fig.axes[1].images[0].get_clim() == (0, 1)
+    plt.close(fig)

@@ -75,13 +75,19 @@ def test_empty_filtered_results_and_skipped_variants_preserve_maps():
     assert all_skipped["maps"].empty and all_skipped["matches"].empty
 
 
-@pytest.mark.parametrize("metric", ["normalized_overlap", "normalized_cross_correlation", "cross_covariance"])
+@pytest.mark.parametrize("metric", ["normalized_overlap", "normalized_cross_correlation", "cross_covariance",
+                                    "precision", "iou", "jaccard", "f1", "dice", "tversky"])
 def test_full_placement_pool_and_loss_counts_are_independent_of_shortlist_and_metric(metric):
     host = bundle(progression(1).iloc[1:], "minmax")
     query = bundle(progression(), "minmax")
     result = search_binary_query(host, query, metric=metric, time_scales=[0.5, 1], min_score=1e9)
     assert result["matches"].empty
     pool = result["placements"]
+    assert pool.columns.tolist() == [
+        "score", "time_scale", "transpose_semitones", "row", "col", "grid_onset_QL", "grid_end_QL",
+        "source_onset_QL", "source_end_QL", "required_cells", "shared_cells", "missing_cells",
+        "overlap", "loss_fraction", "extra_cells", "precision", "iou", "f1",
+    ]
     assert len(pool) == np.isfinite(result["maps"].to_numpy()).sum()
     for hit in pool.itertuples():
         kernel = result["variants"][(hit.time_scale, hit.transpose_semitones)]["kernel"]
@@ -89,6 +95,16 @@ def test_full_placement_pool_and_loss_counts_are_independent_of_shortlist_and_me
         assert hit.required_cells == kernel.sum()
         assert hit.shared_cells == (kernel * actual).sum()
         assert hit.missing_cells == np.count_nonzero((kernel == 1) & (actual == 0))
+        assert hit.extra_cells == actual.sum() - hit.shared_cells
+        assert hit.precision == (hit.shared_cells / actual.sum() if actual.any() else 0)
+        assert hit.iou == hit.shared_cells / (hit.required_cells + hit.extra_cells)
+        assert hit.f1 == 2 * hit.shared_cells / (hit.required_cells + actual.sum())
+        if metric in {"precision", "iou", "f1"}:
+            assert hit.score == getattr(hit, metric)
+        elif metric in {"jaccard", "dice"}:
+            assert hit.score == getattr(hit, {"jaccard": "iou", "dice": "f1"}[metric])
+        elif metric == "tversky":
+            assert hit.score == hit.shared_cells / (hit.shared_cells + hit.missing_cells + .5 * hit.extra_cells)
         assert hit.loss_fraction == pytest.approx(1 - hit.overlap)
         if metric == "normalized_overlap":
             assert hit.loss_fraction == pytest.approx(1 - hit.score)
@@ -178,6 +194,61 @@ def test_all_transpositions_chroma_and_too_tall_midi():
     assert set(result["skipped"]["reason"]) == {"taller than host MIDI register"}
 
 
+@pytest.mark.parametrize("metric", ["normalized_overlap", "normalized_cross_correlation", "iou", "f1"])
+def test_all_midi_transpositions_have_row_order_invariant_ties(metric):
+    source = pd.concat([progression(1), progression(7, shift=7)])
+    query = bundle(progression(), "minmax")
+    results = [
+        search_binary_query(bundle(source, "minmax", order), query, transpositions="all",
+                            metric=metric, max_time_iou=None, time_scales=[1, .5])
+        for order in ["high_to_low", "low_to_high"]
+    ]
+    pd.testing.assert_frame_equal(results[0]["maps"], results[1]["maps"])
+    shifts = results[0]["maps"].loc[1].index.tolist()
+    assert shifts == sorted(shifts)
+    for key in ["placements", "matches"]:
+        pd.testing.assert_frame_equal(*(result[key].drop(columns="row") for result in results))
+    assert results[0]["matches"].iloc[:2]["score"].tolist() == [1, 1]
+
+
+def test_midi_explicit_transpositions_deduplicate_in_input_order():
+    host = bundle(progression(), "full")
+    result = search_binary_query(host, bundle(progression(), "minmax"),
+                                 transpositions=[0, 12, 2, -10, 12, 0])
+    assert result["maps"].index.tolist() == [(1., 0), (1., 12), (1., 2), (1., -10)]
+
+
+def test_time_overlap_coefficient_suppresses_nested_windows_and_keeps_touching_windows():
+    pool = pd.DataFrame({"score": [1., 1., .9], "grid_onset_QL": [0., 2., 6.], "grid_end_QL": [6., 3.5, 7.]})
+    assert rank_query_matches(pool, max_time_iou=.25)["score"].tolist() == [1., 1., .9]
+    for iou in (None, .25):
+        hits = rank_query_matches(pool, max_time_iou=iou, max_time_overlap_coef=.5)
+        assert hits["grid_onset_QL"].tolist() == [0., 6.]
+    hits = rank_query_matches(pool, max_time_iou=None, max_time_overlap_coef=0.)
+    assert hits["grid_onset_QL"].tolist() == [0., 6.]
+    for value in [-.1, 1.1, np.nan]:
+        with pytest.raises(ValueError, match="max_time_overlap_coef"):
+            rank_query_matches(pool, max_time_overlap_coef=value)
+
+    host = bundle(pd.concat([progression(), progression(6)]), "minmax")
+    query = bundle(progression(), "minmax")
+    result = search_binary_query(host, query, time_scales=[2, .5], max_time_iou=None, max_time_overlap_coef=.5)
+    expected = rank_query_matches(result["placements"], top_n=5, max_time_iou=None, max_time_overlap_coef=.5)
+    pd.testing.assert_frame_equal(result["matches"], expected)
+    with pytest.raises(ValueError, match="max_time_overlap_coef"):
+        search_binary_query(host, query, max_time_overlap_coef=np.inf)
+
+
+def test_query_tversky_weights_affect_scores():
+    query = bundle(progression(), "minmax")
+    host = bundle(progression().iloc[1:], "minmax")
+    result = search_binary_query(host, query, metric="tversky", tversky_alpha=3, tversky_beta=2)
+    hit = result["matches"].iloc[0]
+    assert hit.score == hit.shared_cells / (hit.shared_cells + 3 * hit.missing_cells + 2 * hit.extra_cells)
+    with pytest.raises(ValueError, match="tversky_beta"):
+        search_binary_query(host, query, metric="tversky", tversky_beta=-1)
+
+
 def test_all_hits_plots_preserve_membership_and_aggregate_only_display():
     from matplotlib import pyplot as plt
     from matplotlib.colors import to_rgba
@@ -199,6 +270,29 @@ def test_all_hits_plots_preserve_membership_and_aggregate_only_display():
     pd.testing.assert_frame_equal(before, result["maps"])
     plt.close(piano)
     plt.close(heat)
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_query_heatmaps_skip_removed_variants_and_times(aggregate):
+    from matplotlib import pyplot as plt
+
+    maps = pd.DataFrame([[.3, .7]], index=pd.MultiIndex.from_tuples([(1., 0)], names=[
+        "time_scale", "transpose_semitones"]), columns=[4, 5])
+    matches = pd.DataFrame({"time_scale": [1., 1., 1.], "transpose_semitones": [7, 0, 0],
+                            "grid_onset_QL": [1., 0., 1.25]})
+    result = {"maps": maps, "matches": matches, "metric": "f1"}
+    fig = plot_query_heatmaps({"subset": result}, .25, rank=None, aggregate_transpositions=aggregate,
+                              colors=iter(["red", "green", "blue"]))
+    assert [annotation.get_text() for annotation in fig.axes[0].texts] == ["3"]
+    assert fig.axes[0].images[0].get_clim() == (0, 1)
+    plt.close(fig)
+    with pytest.raises(ValueError, match="colors"):
+        plot_query_heatmaps({"subset": result}, .25, colors=[])
+    with pytest.raises(ValueError, match="at least 3"):
+        plot_query_heatmaps({"subset": result}, .25, rank=None, colors=["red", "green"])
+    fig = plot_query_heatmaps({"subset": result}, .25, rank=1, colors=["red"])
+    assert not fig.axes[0].texts
+    plt.close(fig)
 
 
 @pytest.mark.parametrize("case, expected", [("exact", (4, 0, 0, 1, 1)), ("extra", (4, 4, 0, 1, 0.5)),
