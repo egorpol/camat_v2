@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased][Unreleased]
 
+### Added
+
+- Bundled v1 recording manifest JSON Schemas
+  (`camat/schemas/recording.schema.json` and
+  `camat/schemas/recording-index.schema.json`), the "Recording manifests" guide
+  (`docs/guides/recording-manifests.md`), and schema contract tests.
+- Set-overlap similarity metrics (`precision`, `iou`/`jaccard`, `f1`/`dice`,
+  and `tversky` with `tversky_alpha`/`tversky_beta`) across
+  `camat.pattern_search`, `camat.binary_query`, and `camat.binary_convolution`,
+  plus overlap-coefficient non-maximum suppression (`max_time_overlap_coef` in
+  `camat.binary_query` and `max_window_overlap_coef` in
+  `camat.binary_roundtrip`).
+- Rest-gap, grace-note, and tied-continuation controls (`break_on_rest`,
+  `max_gap`, `include_grace_notes`, `drop_tied_continuations`, and
+  `overlap_tolerance`) on `melodic_interval_distribution`,
+  `display_melodic_interval_distribution`, and
+  `display_successive_pitch_transition_heatmaps`, plus `backend="none"` support
+  across `camat.analysis_utils` display helpers and export of
+  `display_filtered_piano_roll` in `camat.analysis_utils.__all__`.
+
+### Changed
+
+- `camat.pattern_search` replaces the 4D sliding correlation loop with a
+  pure-NumPy `rfft2` and integral-image NCC path in `O(H·W)` memory (with a
+  chunked vectorized fallback for extreme-magnitude inputs, exact-zero
+  nonnegative FFT cleanup, and 1-ulp constant-window zeroing) and documents all
+  16 exports in `camat.pattern_search.__all__`.
+- `build_duration_counts`, `display_duration_distribution`, and
+  `notebooks/df_statistics.ipynb` prefer `Logical Duration` by default so tied
+  notes are counted by their full logical length rather than only the first
+  tied segment.
+- Updated DdT Vol. 2–5 repository links in `docs/guides/edition-corpora.md`.
+
+### Fixed
+
+- `camat.analysis_utils` onset-position histograms, pitch and duration counts,
+  filtering, and melodic transitions: preserved deliberate short internal
+  measures, inferred measure metadata from the full reference score instead of
+  filtered slices, fixed bin-edge wrapping and float tolerance, kept
+  zero-duration final bars, avoided duplicate Bokeh factor labels and
+  display-formatted meter group collisions, dropped `NaN` pitches before
+  normalization, stopped leaking `sort_*` helper columns into
+  `display_pitch_class_distributions`, normalized transition matrices before
+  `max_pitches` truncation, and fixed CSS color parsing,
+  `display_filtered_piano_roll` barline rendering, flat pitch parsing (`B-4`),
+  and multi-source label and color handling.
+- `camat.pattern_search`, `camat.binary_query`, `camat.binary_convolution`,
+  `camat.binary_roundtrip`, and `camat.overlay`: made `transpositions="all"`
+  tie-breaking and `pitch_mode="intervals"` scaling independent of `row_order`,
+  fixed non-array kernel inputs and NCC zero-variance and `[-1, 1]` bounds,
+  prevented duplicate pickup labels under `padding="same"`, handled
+  MIDI-indexed rows and `source_row_position` fallback in `binary_roundtrip`,
+  fixed subsetted `plot_query_heatmaps` maps, added `1e-9` coordinate snapping
+  in `_quantize_coordinates`, fixed cumulative replay in
+  `animate_sliding_window`, and fixed chroma, named-index, and `NaN`-range
+  handling in `camat.overlay`.
+
 ## [0.2.13][0.2.13] - 2026-12-23
 
 ### Added
